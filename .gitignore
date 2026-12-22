@@ -1,4 +1,4 @@
-# Local source selections, hook files, state and credentials
+# 只共享空白来源模板，排除个人配置、钩子、状态与凭据。
 source.conf
 source.conf.*
 !source.conf.example
@@ -21,7 +21,7 @@ hooks.json
 .gemini/
 .ssh/
 
-# Build and editor output (wsl/files/bin contains the tracked CLI)
+# 构建和编辑器产物。保留 wsl/files/bin 中的工作台入口。
 /windows/bin/
 /windows/obj/
 *.exe
@@ -38,7 +38,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# No desktop or terminal captures
+# 桌面和终端截图、录屏可能包含私人对话。
 *.png
 *.jpg
 *.jpeg
