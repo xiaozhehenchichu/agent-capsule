@@ -2,7 +2,7 @@
 
 **在 WSL 操作会话，在 Windows 一眼看进度。**
 
-[安装工作台](docs/INSTALL.md)　·　[连接 Windows](docs/INSTALL.md#windows)　·　[运行测试](docs/TESTING.md)　·　[安全与隐私](SECURITY.md)
+[安装工作台](docs/INSTALL.md#wsl)　·　[连接 Windows](docs/INSTALL.md#windows)　·　[运行测试](tests/)　·　[安全与隐私](SECURITY.md)
 
 已下载 Releases 运行包？按包内的 `快速开始.md` 配置即可，Windows 端无需编译。
 
@@ -26,6 +26,8 @@
 面板已打开时仍可能显示「无事件」。启用[状态钩子](docs/INSTALL.md#状态钩子)后，「待定」可能表示正在等待输入或处理后台任务。「已回复」只表示本轮回复结束，工程是否成功还要看产物和测试。
 
 ## 目录介绍
+
+点击目录名查看该目录的文件说明，或从右侧链接直接打开源码与指南。
 
 | 目录 | 这里有什么 | 从哪里看起 |
 | --- | --- | --- |
