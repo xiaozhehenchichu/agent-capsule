@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 184" width="880" height="184" role="img" aria-labelledby="title desc" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC, sans-serif">
+  <title id="title">PaneBeacon 的本地状态流</title>
+  <desc id="desc">在 WSL 里操作 AGY 和 Codex。Windows 只读本地状态快照。图中运行中和已回复均为示例。</desc>
+  <rect width="880" height="184" rx="16" fill="#101722"/>
+  <g fill="#bdcadb" font-size="15" font-weight="600">
+    <text x="48" y="40">WSL</text>
+    <text x="505" y="40">Windows</text>
+  </g>
+  <g fill="none" stroke="#52627b" stroke-width="1.5">
+    <rect x="48" y="57" width="228" height="94" rx="12" fill="#182332"/>
+    <path d="M48 88h228"/>
+    <path d="M62 68l5 5-5 5m9 0h6" stroke="#91cffb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="88" y="78" font-family="Consolas, monospace" font-size="16" fill="#dfebfa">pane-beacon</text>
+  <rect x="58" y="94" width="208" height="25" rx="5" fill="#2c4055"/>
+  <path d="M66 102l5 5-5 5" stroke="#92dbff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-size="16" font-weight="600" fill="#edf3fa">
+    <text x="84" y="112">AGY</text>
+    <text x="84" y="139">Codex</text>
+  </g>
+  <g stroke="#7597b5" stroke-width="1.6" stroke-linecap="round" fill="none">
+    <path d="M294 104h74m38 0h71"/>
+    <path d="M470 98l7 6-7 6" stroke-linejoin="round"/>
+    <g stroke="#76dfc1" stroke-width="2">
+      <rect x="379" y="100" width="16" height="12" rx="3"/>
+      <path d="M382 100v-3a5 5 0 0 1 10 0v3m-5 5v2"/>
+    </g>
+  </g>
+  <text x="387" y="79" text-anchor="middle" font-size="15" fill="#bed0e2">只读快照</text>
+  <rect x="505" y="76" width="334" height="56" rx="28" fill="#202b3b" stroke="#53647b" stroke-width="1.5"/>
+  <g fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M525 111c6-2 5-15 10-15s4 13 10 15m-16-3q6-3 12 0" stroke="#c0abff"/>
+    <g stroke="#86ccff">
+      <rect x="667" y="96" width="20" height="16" rx="4"/>
+      <path d="M672 101l3 3-3 3m6 0h4"/>
+    </g>
+    <path d="M649 95v18" stroke="#4b5c73" stroke-width="1.4"/>
+    <path d="M807 106l5-5 5 5" stroke="#bac9dc"/>
+  </g>
+  <g font-size="17" font-weight="600" fill="#f2f6fc">
+    <text x="553" y="110">AGY</text>
+    <text x="695" y="110">Codex</text>
+  </g>
+  <g font-size="15">
+    <text x="596" y="109" fill="#7fe4c6">运行中</text>
+    <text x="752" y="109" fill="#93d4ff">已回复</text>
+  </g>
+</svg>
