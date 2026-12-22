@@ -14,6 +14,14 @@ PaneBeacon 是给 Windows 上使用 WSL 的开发者准备的本地终端会话�
 | 已回复 | 这一轮回复结束。工程是否成功仍需检查产物与测试 |
 | 未配置、离线、未知 | 检查本地配置、发行版运行状态或快照读取情况 |
 
+## 为什么做 PaneBeacon
+
+我平时在 WSL 里跑 Codex 的 Dot 会话。切回 Windows 继续做别的事后，看不到终端，就很难判断刚才那轮到底还在跑、在等输入，还是已经回复了。为了确认一次，我得切回 WSL 找到原窗口。PaneBeacon 就是为了解决这件小事：**不用切回终端，也能先看一眼状态；需要介入时，再回原会话。**
+
+WSL 工作台负责打开和切换 AGY／Codex 会话；Windows 胶囊只显示本地状态快照。它不读聊天正文、不发指令，也不自动批准操作。状态取决于本地 CLI 是否发出事件：没有事件就不猜，收到「已回复」也只表示本轮回复结束，不代表代码正确或测试通过。
+
+**Why I built it:** I run my Codex Dot sessions in WSL. Once I switch back to Windows, I can’t tell at a glance whether a turn is still running, waiting, or has replied. PaneBeacon puts that signal on the desktop and leaves all session controls in WSL. A reply is not proof that the work passed.
+
 ## 使用前
 
 Windows 11 x64、当前版 WSL、.NET Framework 4.8 及其 64 位 C# 编译器。Linux 侧需要普通用户、Bash、Python 3.9+（含 curses）、tmux、GNU coreutils、find、grep、ps 和 watch。推荐 UTF-8 终端。Git 可选。
