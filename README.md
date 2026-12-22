@@ -25,8 +25,17 @@
 
 面板已打开时仍可能显示「无事件」。启用[状态钩子](docs/INSTALL.md#状态钩子)后，「待定」可能表示正在等待输入或处理后台任务。「已回复」只表示本轮回复结束，工程是否成功还要看产物和测试。
 
-## 仓库导航
+## 目录介绍
 
-[文档](docs/) · [WSL 入口](wsl/files/bin/pane-beacon) · [Windows 源码](windows/Capsule.cs) · [测试用例](tests/) · [来源与依赖](NOTICE.md) · [MIT 许可证](LICENSE)
+| 目录 | 这里有什么 | 从哪里看起 |
+| --- | --- | --- |
+| [`docs/`](docs/) | 从安装工作台到连接桌面胶囊的分步说明 | [安装与回退](docs/INSTALL.md) · [测试指南](docs/TESTING.md) |
+| [`wsl/`](wsl/) | 创建和复用 tmux 会话，接收 AGY、Codex 事件并生成本地快照 | [工作台入口](wsl/files/bin/pane-beacon) · [钩子模板](wsl/templates/) · [状态脚本](wsl/files/lib/pane-beacon/status.py) |
+| [`windows/`](windows/) | 读取指定 WSL 用户的快照，在桌面胶囊里显示进度 | [读取与校验](windows/Source.cs) · [界面与交互](windows/Capsule.cs) · [构建脚本](windows/build.ps1) |
+| [`tests/`](tests/) | 用模拟事件验证工作台、来源切换和失联恢复 | [WSL 隔离测试](tests/wsl_test.py) · [Windows 来源测试](tests/SourceTests.cs) |
+
+**跟着一次回复读源码**　[status.py](wsl/files/lib/pane-beacon/status.py) 记录回复事件并生成快照 → [Source.cs](windows/Source.cs) 校验和解析快照 → [Capsule.cs](windows/Capsule.cs) 把 `reply` 显示为「已回复」。
+
+[安全与隐私](SECURITY.md) · [来源与依赖](NOTICE.md) · [MIT 许可证](LICENSE)
 
 **源码预览版** · 需要 Windows 11 x64 和 WSL。真实 CLI 钩子、跨发行版切换和多屏缩放尚未完整验证。详见[测试范围](docs/TESTING.md#预览限制)。
