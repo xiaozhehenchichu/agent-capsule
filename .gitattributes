@@ -1,3 +1,4 @@
+# Windows 和 WSL 共用同一份源码，保留 LF 以便 Bash 直接执行入口脚本。
 * text=auto eol=lf
 wsl/files/bin/pane-beacon text eol=lf
 *.py text eol=lf
