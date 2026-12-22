@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${HOME:?HOME required}"
+export PATH="$HOME/.local/bin:/usr/bin:/bin"
+[[ $HOME == /* && -O "$HOME" && "$HOME" == "$(realpath -e -- "$HOME")" ]] || exit 2
+work="$HOME/work"
+[[ -d "$work" && ! -L "$work" ]] || { echo "Run the installer first." >&2; exit 2; }
+lib="$HOME/.local/lib/pane-beacon"
+mode=attach
+case ${1:-} in
+  --help|-h) echo 'pane-beacon [--detached] [project] | --list | --preview | --check'; exit ;;
+  --list) find "$work" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | LC_ALL=C sort; exit ;;
+  --preview) exec /usr/bin/python3 -I -B "$lib/home.py" --preview ;;
+  --check) for cmd in tmux python3 watch ps agy codex; do command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }; done
+           echo 'PaneBeacon: tools found (login not checked)'; exit ;;
+  --detached) mode=detached; shift ;;
+  -*) exit 2 ;;
+esac
+(( $# <= 1 )) || exit 2
+if [[ $mode == attach && -n ${TMUX:-} ]]; then
+  echo '请从 tmux 外的终端进入 PaneBeacon。' >&2; exit 2
+fi
+case ${1:-} in
+  '') case $PWD in "$work"|"$work"/*) target=$PWD ;; *) target=$work ;; esac ;;
+  /*|.|..|./*|../*) target=$1 ;;
+  *) target=$work/$1 ;;
+esac
+target=$(realpath -e -- "$target")
+[[ -d $target ]] || exit 2
+case $target in
+  "$work") project=$work ;;
+  "$work"/*) rel=${target#"$work"/}; project="$work/${rel%%/*}" ;;
+  *) echo '项目必须在 ~/work 内。' >&2; exit 2 ;;
+esac
+# tmux interprets format strings in start-directory arguments.
+[[ $project != *'#'* && $project != *[[:cntrl:]]* ]] || exit 2
+key=$(printf '%s' "$project" | sha256sum)
+session="PB-${key:0:16}"
+mux=(/usr/bin/tmux -L pane-beacon -f /dev/null)
+tm() { "${mux[@]}" "$@"; }
+agy=$(type -P agy) || { echo 'Missing agy' >&2; exit 1; }
+codex=$(type -P codex) || { echo 'Missing codex' >&2; exit 1; }
+created=0
+code=(/bin/bash --noprofile --norc -c '
+  if command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false status --short --branch
+  else
+    ls -la
+  fi
+  exec /bin/bash --noprofile --norc -i
+')
+if ! tm has-session -t "=$session" 2>/dev/null; then
+  tm new-session -d -s "$session" -n Code -c "$project" "${code[@]}"
+  created=1
+fi
+tm set-window-option -g automatic-rename off
+ensure() {
+  local label=$1
+  shift
+  if ! tm list-windows -t "=$session" -F '#{window_name}' | grep -Fx "$label" >/dev/null; then
+    tm new-window -d -t "=$session:" -n "$label" -c "$project" "$@"
+  fi
+}
+ensure AGY "$agy" --sandbox agentview
+ensure Codex "$codex" agents
+ensure Code "${code[@]}"
+ensure Processes /usr/bin/watch -n 2 -t -x /usr/bin/ps -u "$(id -u)" -o pid,ppid,etime,pcpu,pmem,comm --sort=-pcpu
+ensure Home /usr/bin/python3 -I -B "$lib/home.py"
+tm set-option -t "$session" status-left-length 16
+tm set-option -t "$session" status-left '#[bold] PaneBeacon '
+tm set-option -t "$session" status-right ' F6 Home | Ctrl+b w '
+for key in h g C-g; do tm bind-key -T prefix "$key" select-window -t :Home; done
+tm bind-key -n F6 select-window -t :Home
+tm bind-key -n C-q if-shell -F '#{||:#{==:#{window_name},AGY},#{||:#{==:#{window_name},Codex},#{==:#{window_name},Home}}}' \
+  'if-shell -F "#{==:#{window_name},Home}" "detach-client" "select-window -t :Home"' \
+  'if-shell -F "#{!=:#{pane_in_mode},1}" "send-keys C-q"'
+if (( created )); then tm select-window -t "=$session:Home"; fi
+if [[ $mode == detached ]]; then printf 'session=%s\n' "$session"; exit; fi
+exec "${mux[@]}" attach-session -t "=$session"
