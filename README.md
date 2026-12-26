@@ -1,24 +1,22 @@
 # AgentCapsule
 
 **WSL AI Agent 按需工作台 + Windows 零打扰桌面胶囊**  
-*On-demand WSL tmux workbench & zero-popup Windows desktop capsule for CLI AI agents — live status, real-time token ledger, and safe quick-choice replies.*
+*On-demand WSL tmux workbench & zero-popup Windows desktop dock for CLI AI agents — smoked-titanium Bento UI, 3 themes, interactive token analytics, and safe quick-choice replies.*
 
 ![AgentCapsule 本地状态流](docs/assets/status-flow.svg)
 
 [安装工作台](docs/INSTALL.md#wsl)　·　[连接 Windows](docs/INSTALL.md#windows)　·　[运行测试](tests/)　·　[安全与隐私](SECURITY.md)
 
-## 为什么是 AgentCapsule
-
-在 WSL 里同时跑多个 CLI AI Agent（如 `AGY` / `Codex`），切窗口看进度、算 Token 消耗、处理确认菜单往往打断心流。**AgentCapsule** 把 WSL 终端工作台与 Windows 桌面悬浮胶囊拧成一个轻量、安全、零打扰的本地闭环：
+## 核心能力
 
 1. **按需工作台（`agent-capsule`）**  
-   启动或重连默认只打开 `Code`、`Tokens`、`Processes`、`Home`，**绝不后台强拉 `AGY` 或 `Codex`**；在 `Home` 中按 `Enter` 或 `n` / `Ctrl+n` 才按需启动。内置 `Ctrl+q` 三层返回（对话 → 会话列表 → 首页 → 暂离）与宽屏防抖实时预览（`↑`/`↓`，`Ctrl+b P` 开关）。
-2. **零打扰 Windows 胶囊（`AgentCapsule.exe`）**  
-   单文件 WinForms 悬浮胶囊，内置多尺寸 `.ico` 图标与 6 态动态系统托盘徽章、Win11 原生圆角阴影、边缘吸附、偏好持久化与休眠唤醒自动重连。**零弹窗、零气泡**，统一展示 `执行中` / `已完成` / `等待中` / `待选择` / `已中断` / `异常`。
-3. **实时 Token 记账（`agent-capsule-tokens`）**  
-   AGY 抗压缩累计统计、Codex 只读 SQLite 历史回填与 MCP 零重复升级、`Tokens` 交互窗格、tmux 状态栏实时更新、`token-daily.tsv` 每日归档，并通过 `same:<tag>` 缓存低开销同步至 Windows 胶囊。
+   启动或重连默认只打开 `Code`、`Tokens`、`Processes`、`Home`，**绝不后台强拉 `AGY` 或 `Codex`**；在 `Home` 中按 `Enter`、`1-6` 直达或 `n` / `Ctrl+n` 才按需启动。内置 `Ctrl+q` 三层返回（对话 → 会话列表 → 首页 → 暂离）与宽屏防抖实时预览（`↑`/`↓`，`Ctrl+b P` 开关）。
+2. **Smoked Titanium Bento 桌面胶囊（`AgentCapsule.exe`）**  
+   单文件 WinForms 悬浮坞，内置全新 **胶囊透镜几何 `.ico` 图标** 与 6 态动态托盘徽章、**三套原生主题**（`曜石钛金` / `瓷白磨砂` / `深海极光`，自动联动 Win11 DWM 深浅边框并持久化）。紧凑态与 Win11 圆角同心，含顶部实时微光条与今日 Token 快捷芯片；展开态采用 **2 列 Bento 卡片**、**统一 Spotlight 回复坞**、**纵向时间线** 与 **零分配字体缓存 + 自适应轮询**。**零弹窗、零气泡**，统一展示 `执行中` / `已完成` / `等待中` / `待选择` / `已中断` / `异常`。
+3. **实时 Token 记账与交互趋势（`agent-capsule-tokens`）**  
+   AGY 抗压缩累计统计、Codex 只读 SQLite 历史回填与 MCP 零重复升级、`Tokens` 交互窗格（含文件指纹缓存与 `15s` SQLite 节流）、`--tmux-status` 快速缓存通道、`token-daily.tsv` 每日归档，以及 Windows 端 **Input/Output/Cache 三段构成条**、**悬停查看每日明细的交互式 7 日堆叠柱状图**。
 4. **安全快捷点选与简短回复**  
-   仅在内存中识别终端底部交互菜单（严格过滤普通正文与会话目录列表），支持展开面板直接点选（涉及权限 / 信任 / 删除 / 命令执行项需 **5 秒内二次点击确认**）及内嵌中文输入栏发送简短回复。
+   仅在内存中识别终端底部交互菜单（严格过滤普通正文与会话目录列表），支持展开面板点击或 `1-6` 快捷键发送（高危权限 / 信任 / 删除 / 命令项需 **5 秒内二次点击确认**，并附实时倒计时进度条），以及内嵌中文输入栏发送简短回复。
 
 ## 快速开始
 
@@ -52,5 +50,5 @@
 
 - 仓库**不含**任何个人配置、用户名、发行版名、会话记录、截图或编译产物。
 - Windows 端仅通过 EXE 旁本地 `source.conf` 指定目标 WSL 发行版与非 `root` 用户；未配置或目标发行版离线时**绝不冷启动 WSL**。
-- 状态文件仅保存 `{boot, state, ts}`，Token 账本仅记录数值计数；终端待选菜单仅在内存中解析，不落盘对话正文。
+- 状态文件仅保存 `{boot, state, ts}`（自动清理 30 天以上陈旧条目），Token 账本仅记录数值计数；终端待选菜单仅在内存中解析，不落盘对话正文。
 - 详见 [SECURITY.md](SECURITY.md) 与 [MIT 许可证](LICENSE)。

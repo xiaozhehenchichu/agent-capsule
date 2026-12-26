@@ -456,6 +456,22 @@ def record(agent):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+    _prune_stale(out["ts"])
+
+
+def _prune_stale(now_ts, max_age_s=30 * 86400):
+    cutoff = now_ts - max_age_s
+    try:
+        for p in STATE.iterdir():
+            if not FILE.fullmatch(p.name) or p.is_symlink():
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def snapshot():

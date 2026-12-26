@@ -158,10 +158,11 @@ static class SourceTests {
             j.Update(vf.Tokens);
             Check(File.Exists(tmpTsv) && File.ReadAllText(tmpTsv, Encoding.UTF8).Contains("2026-12-26\t600\t-\t560\t0"), "journal round-trip");
 
-            var pOut = new Prefs { HasPos = true, X = 123, Y = 456, TopMost = false, Tab = 2 };
+            var pOut = new Prefs { HasPos = true, X = 123, Y = 456, TopMost = false, Tab = 2, Theme = "porcelain" };
             pOut.Save(tmpPrefs);
             Prefs pIn = Prefs.Load(tmpPrefs);
-            Check(pIn.HasPos && pIn.X == 123 && pIn.Y == 456 && !pIn.TopMost && pIn.Tab == 2, "prefs round-trip");
+            Check(pIn.HasPos && pIn.X == 123 && pIn.Y == 456 && !pIn.TopMost && pIn.Tab == 2 && pIn.Theme == "porcelain", "prefs round-trip");
+            Check(Prefs.NormalizeTheme("bogus") == "obsidian", "prefs theme normalize");
         } finally {
             if (File.Exists(tmpTsv)) File.Delete(tmpTsv);
             if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
@@ -206,7 +207,7 @@ static class SourceTests {
             string tmpPrev = Path.Combine(Path.GetTempPath(), "ac-prev-" + Guid.NewGuid().ToString("N"));
             try {
                 Capsule.RenderPreviewSuite(tmpPrev);
-                foreach (var fn in new[] { "1-compact.png", "2-expanded-prompt.png", "3-token-overview.png", "4-token-daily.png" }) {
+                foreach (var fn in new[] { "1-compact-obsidian.png", "2-bento-obsidian.png", "3-bento-porcelain.png", "4-token-overview.png", "5-token-daily.png" }) {
                     Check(File.Exists(Path.Combine(tmpPrev, fn)) && new FileInfo(Path.Combine(tmpPrev, fn)).Length > 1000, "preview " + fn);
                 }
             } finally {

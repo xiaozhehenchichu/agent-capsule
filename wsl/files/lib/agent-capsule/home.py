@@ -380,10 +380,11 @@ def main(scr):
         rule_w = max(4, min(cols - 3, 96))
         brand = " ◆ AgentCapsule "
         put(0, 1, brand, attrs["brand"])
-        clock_s = datetime.datetime.now().strftime("%H:%M")
+        active_cnt = sum(1 for t in ("AGY", "Codex") if t in wins_now)
+        clock_s = f"{active_cnt}/2 运行 · " + datetime.datetime.now().strftime("%H:%M")
         put(0, 1 + text_cells(brand) + 2, f"/  工作台   {short}", attrs["dim"])
-        if cols > 48:
-            put(0, cols - 2 - len(clock_s), clock_s, attrs["dim"])
+        if cols > 54:
+            put(0, cols - 2 - text_cells(clock_s), clock_s, attrs["dim"])
 
         if rows > 10:
             put(1, 1, "─" * rule_w, attrs["dim"])
@@ -437,7 +438,7 @@ def main(scr):
             put(rows - 2, 1, command + " ▌", attrs["title"])
             put(rows - 1, 1, "Enter 确认  ·  Esc 取消", attrs["dim"])
         else:
-            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · n/Ctrl+n 新会话 · Ctrl+q 暂离", attrs["title"])
+            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · r 刷新 · n/Ctrl+n 新会话 · Ctrl+q 暂离", attrs["title"])
             put(
                 rows - 1,
                 1,
@@ -490,6 +491,12 @@ def main(scr):
         elif isinstance(key, str) and key in ("1", "2", "3", "4", "5", "6"):
             i = int(key) - 1
             message = activate_item(i)
+        elif key in ("r", "R"):
+            wins_now = open_windows()
+            last_stamp = state_stamp(led_d, stat_d)
+            tok_data = read_token_data(led_d)
+            agent_states = read_agent_states(stat_d, boot_id)
+            message = f"已刷新 ({datetime.datetime.now().strftime('%H:%M:%S')})"
         elif key == "/":
             command = "/"
         elif key == "q":

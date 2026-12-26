@@ -1474,6 +1474,36 @@ def mode_sync(argv: list[str]) -> int:
 
 
 def mode_tmux_status() -> int:
+    today_iso = now_local().date().isoformat()
+    d = state_dir()
+    cache_path = d / "tmux-status.cache"
+    cs = pathlib.Path.home() / ".codex" / "state_5.sqlite"
+
+    def _file_sig(p: pathlib.Path) -> list[int] | None:
+        try:
+            st = p.lstat()
+            return [int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)]
+        except OSError:
+            return None
+
+    stamp = [
+        today_iso,
+        _file_sig(d / "token-sessions.json"),
+        _file_sig(d / "token-events.jsonl"),
+        _file_sig(cs),
+        _file_sig(pathlib.Path(str(cs) + "-wal")),
+    ]
+    try:
+        if cache_path.is_file() and not cache_path.is_symlink():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("stamp") == stamp:
+                age = _seconds_since_iso(str(cached.get("last_event_ts") or ""))
+                dot = "● " if (age is not None and age <= 30.0) else ""
+                print(f"{dot}今 {fmt_tok(cached.get('today_total'))} · 累 {fmt_tok(cached.get('all_total'))}")
+                return 0
+    except (OSError, ValueError, TypeError):
+        pass
+
     try:
         sync_codex_sqlite()
     except Exception:
@@ -1482,6 +1512,22 @@ def mode_tmux_status() -> int:
     ov = compute_cumulative_overview(sessions, events)
     age = _seconds_since_iso(ov["last_event_ts"])
     dot = "● " if (age is not None and age <= 30.0) else ""
+    try:
+        new_stamp = [
+            today_iso,
+            _file_sig(d / "token-sessions.json"),
+            _file_sig(d / "token-events.jsonl"),
+            _file_sig(cs),
+            _file_sig(pathlib.Path(str(cs) + "-wal")),
+        ]
+        atomic_write_json(cache_path, {
+            "stamp": new_stamp,
+            "today_total": to_int(ov["today"]["total_tokens"]),
+            "all_total": to_int(ov["all_time"]["total_tokens"]),
+            "last_event_ts": str(ov["last_event_ts"] or ""),
+        })
+    except Exception:
+        pass
     print(f"{dot}今 {fmt_tok(ov['today']['total_tokens'])} · 累 {fmt_tok(ov['all_time']['total_tokens'])}")
     return 0
 

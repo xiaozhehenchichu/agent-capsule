@@ -11,9 +11,9 @@ import tempfile
 
 HASHES = {
     "bin/agent-capsule": "276002e6270b1a446337d564903aad8a9dbbb8799d7e26f9823b024fee805f02",
-    "bin/agent-capsule-tokens": "010f0374686007cd08d295a041263a53fce67f02aa89cc637ce47cb4d4bcf09c",
-    "lib/agent-capsule/home.py": "d11357606493ad815d734a889ebb5b9fd388a5f6407827d2dc5ff513bdf699f6",
-    "lib/agent-capsule/status.py": "c025b5339cbbf3dba1480b375598e586519f4f0006626f577f517d81798b2c5e",
+    "bin/agent-capsule-tokens": "63f06ca5a55fe0d85cf3a8e439d7ed4bcbe7417472c4206603af94adb4e82444",
+    "lib/agent-capsule/home.py": "823b49458b6a484cde8e2a20f1369769c82fee9a16b8801beadcae5b49dbf7e5",
+    "lib/agent-capsule/status.py": "b1b4a1ebb7be003e929356ff48395a84fa45d3c1a73e188cd7083b9b34104691",
     "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
 }
 ROOT = Path(__file__).resolve().parent / "files"

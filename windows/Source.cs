@@ -115,6 +115,12 @@ static partial class Capsule {
         public int Y;
         public bool TopMost = true;
         public int Tab;
+        public string Theme = "obsidian";
+
+        public static string NormalizeTheme(string value) {
+            if (value == "porcelain" || value == "midnight" || value == "obsidian") return value;
+            return "obsidian";
+        }
 
         public static Prefs Load(string path) {
             var p = new Prefs();
@@ -147,6 +153,8 @@ static partial class Capsule {
                             if (t > 2) t = 2;
                             p.Tab = t;
                         }
+                    } else if (key == "theme") {
+                        p.Theme = NormalizeTheme(val.ToLowerInvariant());
                     }
                 }
                 if (hasX && hasY) {
@@ -169,6 +177,7 @@ static partial class Capsule {
                 }
                 sb.Append("top_most=").Append(TopMost ? "1" : "0").Append("\r\n");
                 sb.Append("tab=").Append(Tab.ToString(Inv)).Append("\r\n");
+                sb.Append("theme=").Append(NormalizeTheme(Theme)).Append("\r\n");
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
                 if (File.Exists(path)) {
