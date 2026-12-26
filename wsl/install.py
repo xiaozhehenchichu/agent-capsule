@@ -11,8 +11,8 @@ import tempfile
 
 HASHES = {
     "bin/agent-capsule": "276002e6270b1a446337d564903aad8a9dbbb8799d7e26f9823b024fee805f02",
-    "bin/agent-capsule-tokens": "9750144f3a90879683c7a2f8ec398b3bba46353553aca9ae1c425cbd6ffd9729",
-    "lib/agent-capsule/home.py": "f2f02e48759ac40dcba0bdd43d9731d4c520daca16d768e999f24f43331e544a",
+    "bin/agent-capsule-tokens": "010f0374686007cd08d295a041263a53fce67f02aa89cc637ce47cb4d4bcf09c",
+    "lib/agent-capsule/home.py": "d11357606493ad815d734a889ebb5b9fd388a5f6407827d2dc5ff513bdf699f6",
     "lib/agent-capsule/status.py": "c025b5339cbbf3dba1480b375598e586519f4f0006626f577f517d81798b2c5e",
     "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
 }

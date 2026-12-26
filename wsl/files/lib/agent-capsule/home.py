@@ -391,14 +391,14 @@ def main(scr):
         if rows > 12:
             bar = make_prop_bar(tok_data["agy"], tok_data["cdx"], 12) if cols >= 68 else ""
             tok_txt = (
-                f"Token 实时  今日 {fmt_tok(tok_data['t1'])} · 近7天 {fmt_tok(tok_data['t7'])}"
+                f"Token 实时: 今日 {fmt_tok(tok_data['t1'])} · 近7天 {fmt_tok(tok_data['t7'])}"
                 f" · 累计 {fmt_tok(tok_data['all'])}"
             )
             put(2, 1, tok_txt, attrs["title"])
             if cols >= 78:
                 put(3, 1, f"✦ AGY {fmt_tok(tok_data['agy'])}", attrs["purple"])
-                put(3, 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2, f"│  >_ Codex {fmt_tok(tok_data['cdx'])}", attrs["blue"])
-                tail_x = 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2 + text_cells(f"│  >_ Codex {fmt_tok(tok_data['cdx'])}") + 3
+                put(3, 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2, f"·  >_ Codex {fmt_tok(tok_data['cdx'])}", attrs["blue"])
+                tail_x = 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2 + text_cells(f"·  >_ Codex {fmt_tok(tok_data['cdx'])}") + 3
                 if bar and tail_x + 12 < cols - 2:
                     put(3, tail_x, bar, attrs["dim"])
             put(4, 1, "─" * rule_w, attrs["dim"])

@@ -1781,7 +1781,7 @@ def tui_main(scr: Any) -> None:
         items = summary["sessions"]
         age = _seconds_since_iso(ov["last_event_ts"])
         live_tag = "● 实时" if (age is not None and age <= 30.0) else now_local().strftime("%H:%M:%S")
-        brand_prefix = "◆ AgentCapsule  /  Token 统计"
+        brand_prefix = "◆ AgentCapsule  /  Token 消耗统计与记录"
         put(0, 1, f"{brand_prefix}   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
         if rows >= 6:
             put(1, 1, "─" * max(4, min(cols - 3, 120)), dim_attr)
