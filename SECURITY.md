@@ -1,29 +1,39 @@
-# PaneBeacon 的信任边界
+# PaneBeacon 的安全与信任边界
 
 ## Windows 侧
 
-请把 EXE 和 `source.conf` 放在只允许本人修改的本地目录。只选择本人信任的发行版、普通用户和安装脚本。允许修改 EXE、配置或目标用户主目录的人可以改变程序行为。发行版名称和用户名用于选择来源，不提供加密身份认证。
+请将 `PaneBeacon.exe` 与 `source.conf` 放在仅本人可写的本地目录，并仅指向本人信任的 WSL 发行版与普通用户（禁止 `root`）。
 
-程序约每 300 毫秒重新检查配置，约每 6 秒查询一次快照。无配置、格式错误或选择 root 时不查询。Windows 只调用系统 wsl.exe 列出运行中的发行版，再用显式的发行版和用户名执行一段固定的 Python 代码。输入值先按严格字符集验证，作为独立参数传入，不拼进 Python 代码，不调用登录 shell。参数不支持自定义命令、路径或其他用户回退。
+- **来源校验**：`source.conf` 仅接受 `distribution=` 与 `user=` 两行（<= 256 字节、拒绝符号链接、空格与命令元字符）。缺失或无效时不执行任何 `wsl.exe` 调用。
+- **防冷启动**：查询快照与发送操作前都会先执行 `wsl.exe --list --running --quiet`；目标发行版未运行时直接返回离线，绝不冷启动 WSL。
+- **固定引导代码**：通过显式 `--distribution` / `--user` 参数运行隔离模式 Python（`-I -B`），校验 Linux 用户名、UID、非符号链接主目录及脚本归属后，分别调用 `~/.local/lib/pane-beacon/bridge.py`（只读快照与 Token 统计）或 `~/.local/lib/pane-beacon/status.py send`（仅在用户主动点击选项或回车发送时调用）。
+- **零弹窗**：源码不包含 `ShowBalloonTip` 或 `MessageBox`，所有状态与发送结果均在胶囊内静默展示。
 
-引导代码核对 Linux 用户名、UID 和主目录归属，按目标 UID 的主目录定位状态脚本，拒绝符号链接路径。它清除继承的环境，固定以 snapshot 模式读取，使用 Python 隔离模式并禁止写入字节码。若发行版在列表查询后恰好退出，WSL 自身可能在第二次调用时重新拉起它。状态灯不会运行工作台入口或向 Agent 发送输入。
+## 快照协议（`PANEBEACON1`）
 
-配置切换一经检测即清空旧结果，迟到的旧请求只做收尾。未运行的来源显示离线。慢读取约 1.5 秒后显示更新中，总预算约 3.2 秒，失败或超时显示未知。轮询间隔内显示的是上次快照。进程检查与采样均有时间差。
+快照由制表符分隔的文本行组成：
 
-## 本地状态协议
+1. 首行 `PANEBEACON1`。
+2. 两行 `panel`（`AGY` / `Codex` 面板开关 `0`/`1`）。
+3. 零至八行 `event`（工具名、8 位十六进制关联片段、状态枚举、Unix 秒数）。
+4. 可选的 `ready`（`ok` / `layer2` / `welcome`）及内存解析的底部交互区 `prompt` / `opt` 行。
+5. 可选的一行 `usage`（日期、只读 Codex SQLite 累计计数、20 位哈希或 `same:<tag>` 缓存命中与 8×8 Token 汇总数组）。
 
-快照是有长度上限的文本，由以下记录按顺序组成。字段之间使用制表符。
+状态枚举仅接受 `working`、`pending`、`reply`、`interrupted`、`error`、`ended`、`unknown`，UI 统一显示为 `执行中` / `等待中` / `已完成` / `已中断` / `异常` / `已结束` / `超时`。
 
-1. 一行 `PANEBEACON1`。
-2. 两行 `panel`，每个工具各一行，字段为工具名和 0 或 1。
-3. 零至八行 `event`，字段为工具名、八位十六进制关联片段、状态枚举和 Unix 秒数。
+## 交互发送安全守卫
 
-工具名只接受 AGY、Codex。事件只接受 working、pending、reply、interrupted、error、ended 和 unknown。重复面板、额外字段、未知状态及非协议文字都会导致该次快照失效。Windows 按每个工具最新的有效事件显示，不按项目隔离。相同秒数使用快照中靠前者。关联片段不是匿名化保证。面板由 tmux 窗口与前台命令名推断，包装器、重命名和子进程可能造成误判。
+- **防误判**：忽略普通编号正文、`>` 引用块以及带有 `? help` / `enter open` / `alt+]` / `^x a focus` 等列表特征的会话目录（避免误把 Codex Command Center 或 AGY Layer-2 列表识别为菜单）。
+- **指纹校验**：发送 `choice` 或 `cancel` 前重新抓取活体窗格并核对 `prompt_hash`；界面变化即拒绝（`stale_prompt`）。
+- **高危确认**：涉及 `allow` / `trust` / `permission` / `hooks need review` / `execute` / `delete` / `授权` / `信任` / `执行命令` / `删除` 等选项会标记 `risky=1`，Windows 界面要求 5 秒内二次点击确认。
+- **文本保护**：剔除控制字符、限制 500 字，并在登录/工作区信任页、Layer-2 会话列表或存在待选菜单时拒绝发送。
 
-## 状态记录与保留时间
+## 隐私与本地数据
 
-[状态钩子](docs/INSTALL.md#状态钩子)需要接收工具提供的 JSON，可能在内存中包含正文。适配器不会保存原始事件。仅记录 `~/work` 范围的事件，忽略可识别的 AGY 子会话。脚本在 `~/.local/state/pane-beacon` 保存启动标识、事件时间、状态，文件名含工具名和会话标识的哈希片段。快照仅采纳本次系统启动内最近 24 小时的记录，运行或待定超过 30 分钟会转为过期。超期文件不会自动删除。回退也保留这个目录。
+- 状态文件（`~/.local/state/pane-beacon/*.json`）仅存 `{boot, state, ts}`，不保存对话正文。
+- Token 账本仅统计数值字段（输入、输出、缓存读/写与耗时）；读取 Codex `state_5.sqlite` 时启用 `mode=ro`、`pragma query_only=on`、`trusted_schema=off` 及 SQLite authorizer 白名单，绝不读取任何文本列。
+- 终端底部交互区仅在内存中用于识别当前待选项，绝不落盘。
 
-## 分享前
+## 分享前检查
 
-只使用合成示例。不要发布终端或桌面截图、录屏、个人配置、会话标识、真实快照、项目文件、调试日志或崩溃转储。构建和测试不需要 GitHub 凭据。公开问题描述时请移除本机路径、用户名、账户和私有项目名。
+请勿提交 `source.conf`、`capsule-prefs.ini`、`token-daily.tsv`、`hooks.json`、任何 `*.exe` 构建产物、密钥、日志或包含真实会话的截图。

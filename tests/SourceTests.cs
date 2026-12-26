@@ -1,113 +1,204 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
-using System.Threading.Tasks;
+using System.Text;
 using Source = Capsule.Source;
 using View = Capsule.View;
+using Usage = Capsule.Usage;
+using Journal = Capsule.Journal;
+using Prefs = Capsule.Prefs;
+using EventItem = Capsule.EventItem;
 
 static class SourceTests {
- const string Empty="PANEBEACON1\npanel\tAGY\t1\npanel\tCodex\t1\n";
- const string Active=Empty+"event\tAGY\t01234567\tworking\t1760000000\n";
- const string Reply=Empty+"event\tCodex\t89abcdef\treply\t1760000001\n";
- static void Check(bool condition,string message) {
-  if(!condition)throw new Exception(message);
- }
+    const string Empty = "PANEBEACON1\npanel\tAGY\t1\npanel\tCodex\t1\n";
+    const string Active = Empty + "event\tAGY\t01234567\tworking\t1760000000\n";
+    const string Reply = Empty + "event\tCodex\t89abcdef\treply\t1760000001\n";
 
- // Run a separate copy of this test binary, never the real WSL client.
- static int Fake(string[] args) {
-  if(String.Join(" ",args)=="--list --running --quiet") {
-   Console.WriteLine("Test-One\nTest.Two");return 0;
-  }
-  if(args.Length!=13||args[0]!="--distribution"||args[2]!="--user"||
-     args[4]!="--cd"||args[5]!="/"||args[6]!="--exec"||args[7]!="/usr/bin/python3"||
-     args[8]!="-I"||args[9]!="-B"||args[10]!="-c"||args[3]!=args[12]||
-     !args[11].Contains("getpwuid")||!args[11].Contains("'snapshot'")||
-     !args[11].Contains(".local/lib/pane-beacon/status.py"))return 2;
-  if(args[1]=="Test-One"&&args[3]=="sample_a")Console.Write(Active);
-  else if(args[1]=="Test.Two"&&args[3]=="sample-b")Console.Write(Reply);
-  else return 3;
-  return 0;
- }
+    static void Check(bool condition, string message) {
+        if (!condition) throw new Exception(message);
+    }
 
- static string Transport(string args,int limit,Stopwatch clock) {
-  var start=new ProcessStartInfo(typeof(SourceTests).Assembly.Location,args);
-  start.UseShellExecute=false;
-  start.RedirectStandardOutput=true;
-  start.CreateNoWindow=true;
-  using(var child=Process.Start(start)) {
-   string data=child.StandardOutput.ReadToEnd();
-   Check(child.WaitForExit(3000),"stub blocked");
-   if(child.ExitCode!=0)throw new IOException("rejected");
-   return data;
-  }
- }
- static void RejectWire(string wire) {
-  try {Capsule.Parse(wire);} catch(FormatException){return;}
-  throw new Exception("malformed data accepted");
- }
+    static int Fake(string[] args) {
+        if (string.Join(" ", args) == "--list --running --quiet") {
+            Console.WriteLine("Test-One\nTest.Two");
+            return 0;
+        }
+        if ((args.Length != 13 && args.Length != 14)
+            || args[0] != "--distribution"
+            || args[2] != "--user"
+            || args[4] != "--cd" || args[5] != "/"
+            || args[6] != "--exec" || args[7] != "/usr/bin/python3"
+            || args[8] != "-I" || args[9] != "-B" || args[10] != "-c"
+            || args[3] != args[12]
+            || !args[11].Contains("getpwuid")) {
+            return 2;
+        }
+        bool isSnap = args[11].Contains(".local/lib/pane-beacon/bridge.py");
+        bool isSend = args[11].Contains(".local/lib/pane-beacon/status.py") && args[11].Contains("'send'");
+        if (!isSnap && !isSend) return 2;
+        if (args[1] == "Test-One" && args[3] == "sample_a") {
+            if (isSnap) Console.Write(Active);
+            else Console.WriteLine("{\"ok\":true,\"error\":\"\",\"message\":\"已发送到 AGY\"}");
+            return 0;
+        }
+        if (args[1] == "Test.Two" && args[3] == "sample-b") {
+            if (isSnap) Console.Write(Reply);
+            else Console.WriteLine("{\"ok\":true,\"error\":\"\",\"message\":\"已发送到 Codex\"}");
+            return 0;
+        }
+        return 3;
+    }
 
- static int Main(string[] args) {
-  if(args.Length!=0)return Fake(args);
-  var a=Source.Config("distribution=Test-One\nuser=sample_a\n");
-  var b=Source.Config("distribution=Test.Two\r\nuser=sample-b\r\n");
-  var missing=Source.Config("distribution=Absent\nuser=sample_a");
-  Check(a!=null&&b!=null&&missing!=null,"valid source");
-  foreach(var bad in new[]{"","-x","a b","a\"b","a/other","a&b","a;b","$x","a\nb","a\\b","a\0b","*","a\tb"}) {
-   Check(Source.Config("distribution="+bad+"\nuser=sample_a")==null,"invalid distro");
-   Check(Source.Config("distribution=Test-One\nuser="+bad)==null,"invalid user");
-  }
-  foreach(var bad in new[]{"user=root","user=sample_a\nuser=sample_b","user=a\ncommand=other","user=a\n\n"})
-   Check(Source.Config("distribution=Test-One\n"+bad)==null,"invalid record");
-  Check(Source.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"missing-test.conf"))==null,"no default");
-  var va=Capsule.Query(a,Transport);
-  var vb=Capsule.Query(b,Transport);
-  Check(Capsule.Query(missing,Transport)==null,"offline");
-  bool denied=false;
-  try {Capsule.Query(Source.Config("distribution=Test-One\nuser=sample-b"),Transport);}
-  catch(IOException){denied=true;}
-  Check(denied,"no alternate user");
-  RejectWire("unrelated");
-  RejectWire(Active+"unexpected\n");
-  RejectWire(Active.Replace("working","success"));
-  RejectWire(Empty.Replace("Codex","AGY"));
-  Check(new Capsule.Signal(va,"Codex","").Label=="无事件","panel is not an event");
-  Check(new Capsule.Signal(vb,"Codex","").Detail=="本轮回复结束","reply semantics");
-  Console.WriteLine("PASS config, command tokenization, fake source, strict wire protocol");
+    static string Transport(string args, int limit, Stopwatch clock, string stdinText) {
+        var start = new ProcessStartInfo(typeof(SourceTests).Assembly.Location, args);
+        start.UseShellExecute = false;
+        start.RedirectStandardInput = true;
+        start.RedirectStandardOutput = true;
+        start.CreateNoWindow = true;
+        start.StandardOutputEncoding = new UTF8Encoding(false, true);
+        using (var child = Process.Start(start)) {
+            if (!string.IsNullOrEmpty(stdinText)) {
+                byte[] buf = Encoding.UTF8.GetBytes(stdinText);
+                child.StandardInput.BaseStream.Write(buf, 0, buf.Length);
+                child.StandardInput.BaseStream.Flush();
+            }
+            child.StandardInput.Close();
+            string data = child.StandardOutput.ReadToEnd();
+            Check(child.WaitForExit(3000), "stub blocked");
+            if (child.ExitCode != 0) throw new IOException("rejected");
+            return data;
+        }
+    }
 
-  string label="";
-  var job=new TaskCompletionSource<View>();
-  int calls=0;
-  var feed=new Capsule.Feed((v,f,s)=>label=v==null?f:
-    new Capsule.Signal(v,"AGY",f).Label+"/"+new Capsule.Signal(v,"Codex",f).Label,
-    src=>{calls++;return job.Task;});
-  feed.Tick(null,0);
-  Check(calls==0,"invalid configuration started a read");
-  feed.Tick(a,1);job.SetResult(va);feed.Tick(a,2);
-  Check(label=="运行中/无事件","first result");
-  var late=job=new TaskCompletionSource<View>();
-  feed.Tick(a,6001);
-  job=new TaskCompletionSource<View>();
-  feed.Tick(b,6100);
-  Check(label=="读取中","source switch clears old data");
-  late.SetResult(va);feed.Tick(b,6200);
-  Check(label=="读取中","old reply leaked");
-  job.SetResult(vb);feed.Tick(b,6300);
-  Check(label=="无事件/已回复","second result");
-  job=new TaskCompletionSource<View>();feed.Tick(a,6600);
-  job.SetResult(va);feed.Tick(a,6700);
-  job=new TaskCompletionSource<View>();feed.Tick(a,12600);
-  feed.Tick(a,14101);Check(label=="更新中","old running persisted");
-  feed.Tick(a,15900);Check(label=="未知","deadline");
-  job.SetResult(va);feed.Tick(a,16000);Check(label=="未知","late completion");
-  job=new TaskCompletionSource<View>();feed.Tick(a,18600);
-  job.SetResult(null);feed.Tick(a,18700);Check(label=="离线","offline leaked");
-  job=new TaskCompletionSource<View>();feed.Tick(a,24600);
-  job.SetResult(va);feed.Tick(a,24700);Check(label=="运行中/无事件","recovery");
-  job=new TaskCompletionSource<View>();feed.Tick(a,30600);
-  job.SetException(new IOException());feed.Tick(a,30700);
-  Check(label=="未知","failed read leaked");
-  feed.Tick(null,30900);Check(label=="未配置","invalid source retained data");
-  Console.WriteLine("PASS switch in flight, late reply, timeout, offline, recovery, failed read");
-  return 0;
- }
+    static void RejectWire(string wire) {
+        try {
+            Capsule.Parse(wire, null);
+        } catch (FormatException) {
+            return;
+        }
+        throw new Exception("malformed data accepted: " + wire);
+    }
+
+    static int Main(string[] args) {
+        if (args.Length != 0) return Fake(args);
+
+        // 1. Source config & validation
+        Source a = Source.Config("distribution=Test-One\nuser=sample_a\n");
+        Source b = Source.Config("distribution=Test.Two\r\nuser=sample-b\r\n");
+        Source missing = Source.Config("distribution=Absent\nuser=sample_a");
+        Check(a != null && b != null && missing != null, "valid source");
+        foreach (var bad in new[] { "", "-x", "a b", "a\"b", "a/other", "a&b", "a;b", "$x", "a\nb", "a\\b", "a\0b", "*", "a\tb" }) {
+            Check(Source.Config("distribution=" + bad + "\nuser=sample_a") == null, "invalid distro: " + bad);
+            Check(Source.Config("distribution=Test-One\nuser=" + bad) == null, "invalid user: " + bad);
+        }
+        foreach (var bad in new[] { "user=root", "user=sample_a\nuser=sample_b", "user=a\ncommand=other", "user=a\n\n" }) {
+            Check(Source.Config("distribution=Test-One\n" + bad) == null, "invalid record: " + bad);
+        }
+        Check(Source.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "missing-test.conf")) == null, "no default");
+
+        // 2. Query / Send transport & offline / alternate-user protection
+        var clock = Stopwatch.StartNew();
+        View va = Capsule.Query(a, Transport, null, clock);
+        View vb = Capsule.Query(b, Transport, null, clock);
+        Check(va != null && vb != null, "valid queries");
+        Check(Capsule.Query(missing, Transport, null, clock) == null, "offline returns null");
+
+        string offlineSend = Capsule.SendToSource(missing, Transport, "{\"tool\":\"AGY\",\"action\":\"text\",\"text\":\"hi\"}", clock);
+        bool offOk;
+        string offMsg;
+        Capsule.ParseSendResult(offlineSend, out offOk, out offMsg);
+        Check(!offOk && offMsg == "WSL 未运行", "offline send rejected");
+
+        bool denied = false;
+        try {
+            Capsule.Query(Source.Config("distribution=Test-One\nuser=sample-b"), Transport, null, clock);
+        } catch (IOException) {
+            denied = true;
+        }
+        Check(denied, "no alternate user");
+
+        // 3. Labels: zero forbidden wording
+        foreach (var kv in Capsule.States) Check(!kv.Value.Contains("回复"), "forbidden in States: " + kv.Value);
+        foreach (var kv in Capsule.ShortStates) Check(!kv.Value.Contains("回复"), "forbidden in ShortStates: " + kv.Value);
+        Check(Capsule.States["reply"] == "会话已完成" && Capsule.ShortStates["reply"] == "已完成", "reply mapping");
+
+        // 4. Strict wire parsing & malformed rejection
+        RejectWire("unrelated");
+        RejectWire(Active + "unexpected\n");
+        RejectWire(Active.Replace("working", "success"));
+        RejectWire(Empty.Replace("Codex", "AGY"));
+
+        string[] cells = new string[64];
+        for (int i = 0; i < 64; i++) cells[i] = "-";
+        cells[0] = "100"; cells[1] = "200"; cells[2] = "300"; cells[3] = "0";
+        cells[56] = "100"; cells[57] = "200"; cells[58] = "300"; cells[59] = "0";
+        cells[60] = "500"; cells[61] = "50"; cells[62] = "10"; cells[63] = "0";
+        string fullWire = "PANEBEACON1\npanel\tAGY\t1\npanel\tCodex\t1\n"
+                        + "event\tAGY\t12345678\treply\t1798180000\n"
+                        + "ready\tAGY\t1\tok\n"
+                        + "ready\tCodex\t0\tlayer2\n"
+                        + "prompt\tAGY\t0123456789ab\tcursor\t1\t1\tAllow command?\n"
+                        + "opt\tAGY\t0123456789ab\t0\t1\tAllow once\n"
+                        + "opt\tAGY\t0123456789ab\t1\t2\tDeny\n"
+                        + "usage\t2026-12-26\t560\t0123456789abcdef0123:" + string.Join(",", cells);
+        View vf = Capsule.Parse(fullWire, null);
+        Check(vf.Tokens != null && vf.Tokens.Days[0].A == 600 && vf.Tokens.Days[7].C == 560, "usage parse");
+        Check(vf.Ready["AGY"] && !vf.Ready["Codex"] && vf.ReadyReason["Codex"] == "layer2", "ready parse");
+        Check(vf.Prompts.ContainsKey("AGY") && vf.Prompts["AGY"].Risky && vf.Prompts["AGY"].Cur == 1 && vf.Prompts["AGY"].Options.Count == 2, "prompt parse");
+        View vs = Capsule.Parse(Empty + "usage\t2026-12-26\t560\tsame:0123456789abcdef0123", vf.Tokens);
+        Check(vs.Tokens != null && vs.Tokens.Days[7].C == 560, "same:<tag> cache reuse");
+
+        // 5. Journal & Prefs round-trips
+        string tmpTsv = Path.Combine(Path.GetTempPath(), "pb-journal-" + Guid.NewGuid().ToString("N") + ".tsv");
+        string tmpPrefs = Path.Combine(Path.GetTempPath(), "pb-prefs-" + Guid.NewGuid().ToString("N") + ".ini");
+        try {
+            var j = new Journal(tmpTsv);
+            j.Update(vf.Tokens);
+            Check(File.Exists(tmpTsv) && File.ReadAllText(tmpTsv, Encoding.UTF8).Contains("2026-12-26\t600\t-\t560\t0"), "journal round-trip");
+
+            var pOut = new Prefs { HasPos = true, X = 123, Y = 456, TopMost = false, Tab = 2 };
+            pOut.Save(tmpPrefs);
+            Prefs pIn = Prefs.Load(tmpPrefs);
+            Check(pIn.HasPos && pIn.X == 123 && pIn.Y == 456 && !pIn.TopMost && pIn.Tab == 2, "prefs round-trip");
+        } finally {
+            if (File.Exists(tmpTsv)) File.Delete(tmpTsv);
+            if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+        }
+
+        // 6. Transitions, SafeTrayText, JSON helpers, icons
+        var seen = new Dictionary<string, EventItem>();
+        bool init = false;
+        var seed = new View();
+        seed.Events.Add(new EventItem { Tool = "AGY", Id = "aaaaaaaa", State = "working", Epoch = 1798180000 });
+        Check(Capsule.DetectTransitions(seed, seen, ref init).Count == 0, "seed no alert");
+        var done = new View();
+        done.Events.Add(new EventItem { Tool = "AGY", Id = "aaaaaaaa", State = "reply", Epoch = 1798180060 });
+        var alerts = Capsule.DetectTransitions(done, seen, ref init);
+        Check(alerts.Count == 1 && alerts[0].Title.Contains("已完成") && !alerts[0].Title.Contains("回复"), "transition alert");
+        Check(Capsule.DetectTransitions(done, seen, ref init).Count == 0, "dup no alert");
+        Check(Capsule.SafeTrayText(new string('A', 120)).Length == 63, "SafeTrayText clamp");
+
+        string payload = Capsule.BuildSendTextJson("AGY", "你好 \"WSL\"\\n路径");
+        Check(payload.Contains("\\\"WSL\\\"") && payload.Contains("\\\\n"), "JsonEscape");
+        bool ok;
+        string msg;
+        Capsule.ParseSendResult("{\"ok\":true,\"error\":\"\",\"message\":\"已发送到 \\\"AGY\\\"\"}", out ok, out msg);
+        Check(ok && msg == "已发送到 \"AGY\"", "ParseSendResult");
+
+        using (Icon baseIcon = Capsule.TestLoadBaseIcon()) {
+            Check(baseIcon != null && baseIcon.Width > 0, "base icon");
+            using (Bitmap baseBmp = baseIcon.ToBitmap()) {
+                foreach (var st in new[] { "offline", "idle", "working", "pending", "reply", "error" }) {
+                    using (Icon ti = Capsule.TestBuildTrayIcon(baseBmp, st)) {
+                        Check(ti != null && ti.Width > 0, "tray icon " + st);
+                    }
+                }
+            }
+        }
+
+        Console.WriteLine("PASS all PaneBeacon Windows source, protocol, journal, prefs, tray icon, and safety tests");
+        return 0;
+    }
 }

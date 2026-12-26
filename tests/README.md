@@ -1,12 +1,10 @@
 # 隔离测试
 
-两套测试都使用模拟数据，无需登录真实 Agent。在仓库根目录运行对应命令。
+两套测试均使用模拟数据，无需登录真实 Agent 或触碰现有会话。
 
-| 环境 | 测试内容 | 运行命令 |
+| 测试 | 覆盖内容 | 运行命令 |
 | --- | --- | --- |
-| [Windows](SourceTests.cs) | 配置校验、切换来源、超时、迟到结果和恢复 | `.\windows\build.ps1 -Test` |
-| [WSL](wsl_test.py) | 隔离安装、会话复用、按键操作、事件转换和回退 | `/usr/bin/python3 -I -B tests/wsl_test.py` |
+| [SourceTests.cs](SourceTests.cs) | 配置校验、离线防冷启、协议解析、零弹窗/禁用词检查、账本/偏好、状态跃迁、JSON 转义与托盘图标 | `.\windows\build.ps1 -Test` |
+| [wsl_test.py](wsl_test.py) | 引导提取校验、安装/回退、按需启动、钩子/防误判、tmux 点选与中文回复、Token 桥接同步 | `/usr/bin/python3 -I -B tests/wsl_test.py` |
 
-WSL 测试用临时 HOME 和独立 tmux 套接字。Windows 测试用子进程模拟查询，真实跨发行版联动仍需单独验证。
-
-[测试前提与覆盖范围](../docs/TESTING.md) · [项目首页](../README.md)
+[测试指南](../docs/TESTING.md) · [返回首页](../README.md)

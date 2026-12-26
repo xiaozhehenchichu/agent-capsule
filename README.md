@@ -1,43 +1,29 @@
 # PaneBeacon
 
-**在 WSL 操作会话，在 Windows 一眼看进度。**
+**在 WSL 按需运行会话，在 Windows 胶囊实时看进度、Token 用量并快捷回复选择。**
 
 [安装工作台](docs/INSTALL.md#wsl)　·　[连接 Windows](docs/INSTALL.md#windows)　·　[运行测试](tests/)　·　[安全与隐私](SECURITY.md)
 
-已下载 Releases 运行包？按包内的 `快速开始.md` 配置即可，Windows 端无需编译。
+## 核心能力
 
-![本地状态流示意图。WSL 中的 AGY 和 Codex 向 Windows 提供只读快照，示例状态为运行中和已回复。](docs/assets/status-flow.svg)
+- **WSL 按需工作台（`pane-beacon`）**：启动或重连默认只打开 `Code`、`Tokens`、`Processes`、`Home`，**不再强制拉起后台 `AGY` 或 `Codex`**；在 `Home` 中按 `Enter` 或 `n` / `Ctrl+n` 才按需启动。
+- **三层返回与预览**：支持 `Ctrl+q` 三层返回（对话 → 会话列表 → 首页 → 暂离）、宽屏分栏防抖实时预览（`↑`/`↓`，`Ctrl+b P` 开关）以及 `Ctrl+n` 统一新建会话。
+- **实时 Token 记账（`pane-beacon-tokens`）**：支持 AGY 抗压缩累计统计、Codex 只读 SQLite 历史回填与 MCP 零重复升级、`Tokens` 交互窗格、状态栏实时显示和 `token-daily.tsv` 每日归档。
+- **Windows 桌面胶囊（零弹窗）**：内置多尺寸 `.ico` 应用图标与 6 态动态系统托盘徽章、Win11 原生圆角阴影、位置/置顶/页签持久化、休眠唤醒自动重连。
+- **明确完成状态**：统一使用 `执行中` / `已完成` / `等待中` / `待选择` / `已中断` / `异常`，不弹通知气泡或对话框。
+- **快捷点选与简短回复**：自动识别 `AGY` / `Codex` 终端内的待选菜单，支持在展开面板直接点击（权限/信任/命令确认项需 5 秒内二次点击确认）及内嵌中文输入栏发送简短回复。
 
-## 为什么做 PaneBeacon
+## 目录结构
 
-我平时在 WSL 里跑 Codex 的 Dot 会话。切回 Windows 写代码后，想知道刚才那轮还在跑、在等我输入，还是已经回复了，就得切回终端找原窗口。
-
-现在我看一眼桌面胶囊，**需要介入时才回到原会话**。
-
-*I built PaneBeacon to keep an eye on my Codex Dot sessions while working in Windows. All session controls stay in WSL.*
-
-## 两端怎么用
-
-| [WSL 工作台](wsl/) | [Windows 状态灯](windows/) |
-| --- | --- |
-| 运行 `pane-beacon`，用方向键选择 AGY 或 Codex，按回车进入。 | 胶囊显示最近一轮的状态。单击查看面板开关和事件时间，拖动可换位置。 |
-| 输入、审批、阅读对话和验证结果都在原会话中完成。 | 只读本地状态快照，不显示对话、不发指令、不代批。 |
-
-面板已打开时仍可能显示「无事件」。启用[状态钩子](docs/INSTALL.md#状态钩子)后，「待定」可能表示正在等待输入或处理后台任务。「已回复」只表示本轮回复结束，工程是否成功还要看产物和测试。
-
-## 目录介绍
-
-点击目录名查看该目录的文件说明，或从右侧链接直接打开源码与指南。
-
-| 目录 | 这里有什么 | 从哪里看起 |
+| 目录 | 说明 | 核心入口 |
 | --- | --- | --- |
-| [`docs/`](docs/) | 从安装工作台到连接桌面胶囊的分步说明 | [安装与回退](docs/INSTALL.md) · [测试指南](docs/TESTING.md) |
-| [`wsl/`](wsl/) | 创建和复用 tmux 会话，接收 AGY、Codex 事件并生成本地快照 | [工作台入口](wsl/files/bin/pane-beacon) · [钩子模板](wsl/templates/) · [状态脚本](wsl/files/lib/pane-beacon/status.py) |
-| [`windows/`](windows/) | 读取指定 WSL 用户的快照，在桌面胶囊里显示进度 | [读取与校验](windows/Source.cs) · [界面与交互](windows/Capsule.cs) · [构建脚本](windows/build.ps1) |
-| [`tests/`](tests/) | 用模拟事件验证工作台、来源切换和失联恢复 | [WSL 隔离测试](tests/wsl_test.py) · [Windows 来源测试](tests/SourceTests.cs) |
+| [`docs/`](docs/) | 安装、配置、回退与测试说明 | [安装指南](docs/INSTALL.md) · [测试指南](docs/TESTING.md) |
+| [`wsl/`](wsl/) | tmux 工作台、Token 记账器、状态与桥接脚本 | [pane-beacon](wsl/files/bin/pane-beacon) · [pane-beacon-tokens](wsl/files/bin/pane-beacon-tokens) · [home.py](wsl/files/lib/pane-beacon/home.py) · [status.py](wsl/files/lib/pane-beacon/status.py) · [bridge.py](wsl/files/lib/pane-beacon/bridge.py) |
+| [`windows/`](windows/) | Windows 悬浮胶囊源码、图标生成器与构建脚本 | [Source.cs](windows/Source.cs) · [Capsule.cs](windows/Capsule.cs) · [generate_icon.py](windows/generate_icon.py) · [build.ps1](windows/build.ps1) |
+| [`tests/`](tests/) | 隔离测试套件（WSL + Windows） | [wsl_test.py](tests/wsl_test.py) · [SourceTests.cs](tests/SourceTests.cs) |
 
-**跟着一次回复读源码**　[status.py](wsl/files/lib/pane-beacon/status.py) 记录回复事件并生成快照 → [Source.cs](windows/Source.cs) 校验和解析快照 → [Capsule.cs](windows/Capsule.cs) 把 `reply` 显示为「已回复」。
+## 安全与隐私
 
-[安全与隐私](SECURITY.md) · [来源与依赖](NOTICE.md) · [MIT 许可证](LICENSE)
-
-**源码预览版** · 需要 Windows 11 x64 和 WSL。真实 CLI 钩子、跨发行版切换和多屏缩放尚未完整验证。详见[测试范围](docs/TESTING.md#预览限制)。
+- 仓库**不含**任何个人配置、用户名、发行版名、会话记录、截图或编译产物。
+- Windows 端仅通过 EXE 旁的本地 `source.conf` 指定目标 WSL 发行版与非 `root` 用户；未配置或 WSL 离线时绝不冷启动 WSL。
+- 详见 [SECURITY.md](SECURITY.md) 与 [MIT 许可证](LICENSE)。

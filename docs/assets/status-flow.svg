@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 184" width="880" height="184" role="img" aria-labelledby="title desc" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC, sans-serif">
   <title id="title">PaneBeacon 的本地状态流</title>
-  <desc id="desc">在 WSL 里操作 AGY 和 Codex。Windows 只读本地状态快照。图中运行中和已回复均为示例。</desc>
+  <desc id="desc">在 WSL 里操作 AGY 和 Codex。Windows 零弹窗读取本地状态快照。图中执行中和已完成均为示例。</desc>
   <rect width="880" height="184" rx="16" fill="#101722"/>
   <g fill="#bdcadb" font-size="15" font-weight="600">
     <text x="48" y="40">WSL</text>
@@ -43,6 +43,6 @@
   </g>
   <g font-size="15">
     <text x="596" y="109" fill="#7fe4c6">运行中</text>
-    <text x="752" y="109" fill="#93d4ff">已回复</text>
+    <text x="752" y="109" fill="#93d4ff">已完成</text>
   </g>
 </svg>

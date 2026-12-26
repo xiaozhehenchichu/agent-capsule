@@ -1,146 +1,649 @@
-"""Local event adapter. Only snapshot output crosses the WSL boundary."""
-import hashlib
-import json
-import os
+import hashlib, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
-import re
-import stat
-import subprocess
-import sys
-import tempfile
-import time
 
-TOOLS = ("AGY", "Codex")
-CODEX = {"UserPromptSubmit": "working", "PermissionRequest": "pending",
-         "Interrupt": "interrupted", "Stop": "reply"}
-OUTCOMES = {"working", "pending", "interrupted", "reply", "error", "ended"}
+HOME = Path.home()
+STATE = HOME / ".local/state/pane-beacon"
+BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+AGENTS = {"Codex", "AGY"}
+STATES = {"working", "reply", "pending", "interrupted", "error", "ended"}
+ACTIVE_STATES = {"working", "pending"}
+ID = re.compile(r"[A-Za-z0-9_-]{1,120}")
+FILE = re.compile(r"(Codex|AGY)-([0-9a-f]{16})\.json")
+SOCK_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
+PANE_RE = re.compile(r"^%[0-9]+$")
+HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 
-
-def locations():
-    home = Path(os.environ["HOME"])
-    state = home / ".local/state/pane-beacon"
-    if not home.is_absolute() or home.stat().st_uid != os.geteuid() or home.resolve() != home:
-        raise ValueError("Invalid home")
-    attrs = state.stat()
-    if (state.resolve() != state or attrs.st_uid != os.geteuid()
-            or not state.is_dir() or stat.S_IMODE(attrs.st_mode) != 0o700):
-        raise ValueError("Invalid state directory")
-    return home, state
-
-
-def interpret(tool, event):
-    if tool == "Codex":
-        result = CODEX.get(event.get("hook_event_name"))
-        if result == "reply" and not event.get("last_assistant_message"):
-            result = "ended"
-        return event.get("session_id"), result
-    key = event.get("conversationId")
-    if event.get("rootConversationId") not in (None, "", key):
-        return None, None
-    action = event.get("hookEventName")
-    if action == "PreInvocation":
-        return key, "working"
-    if action != "Stop":
-        return None, None
-    reason = event.get("terminationReason")
-    if reason == "USER_CANCELED":
-        return key, "interrupted"
-    if reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"):
-        return key, "error"
-    if event.get("fullyIdle") is False:
-        return key, "pending"
-    if event.get("fullyIdle") is True and reason in ("NO_TOOL_CALL", "INJECTED_RESPONSE"):
-        return key, "reply"
-    return key, "ended"
-
-
-def record(tool, boot):
-    home, folder = locations()
-    limit = 8 * 1024 * 1024
-    blob = sys.stdin.buffer.read(limit + 1)
-    if len(blob) > limit:
-        return
-    data = json.loads(blob)
-    if not isinstance(data, dict) or not isinstance(data.get("cwd"), str):
-        return
-    cwd = Path(data["cwd"])
-    root = home / "work"
-    if not cwd.is_absolute() or root.resolve() != root or not cwd.resolve().is_relative_to(root):
-        return
-    key, result = interpret(tool, data)
-    if result not in OUTCOMES or not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,120}", key):
-        return
-    suffix = hashlib.sha256(key.encode()).hexdigest()[:16]
-    dest = folder / f"{tool}-{suffix}.json"
-    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
-        try:
-            json.dump({"boot": boot, "ts": int(time.time()), "state": result}, tmp)
-            tmp.flush()
-            os.replace(tmp.name, dest)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+CURSOR_NUM_RE = re.compile(
+    r"^\s*(?P<cur>[›❯▸▶→●◉>])\s*(?:\[(?P<chk>[ xX✓])\]\s*)?(?P<num>[1-9])[.)]\s+(?P<label>.+?)\s*$"
+)
+PLAIN_NUM_RE = re.compile(
+    r"^\s*(?:\[(?P<chk>[ xX✓])\]\s*)?(?P<num>[1-9])[.)]\s+(?P<label>.+?)\s*$"
+)
+CURSOR_ONLY_RE = re.compile(r"^\s*(?P<cur>[›❯▸▶])\s+(?P<label>\S.+?)\s*$")
+EMPTY_INPUT_RE = re.compile(r"^\s*[›❯>]\s*$")
+YN_RE = re.compile(r"(\[y/n\]|\[Y/n\]|\[y/N\]|\(y/n\)|\(Y/n\)|\(y/N\))")
+PROMPT_HINT_RE = re.compile(
+    r"enter to (?:confirm|select|submit|choose)|"
+    r"press enter to (?:confirm|select|submit|choose)|"
+    r"↑/↓ to (?:navigate|select|choose)|"
+    r"esc(?:ape)? to cancel|"
+    r"select an option|choose \[?1-|"
+    r"enter\s*确认|esc\s*取消|回车确认",
+    re.I,
+)
+LIST_CHROME_RE = re.compile(
+    r"\?\s*help|enter\s+open|(?:alt|option)\+[\[\]]|\^x\s+a\s+focus|←\s*for\s+agents|\?\s*for\s+shortcuts",
+    re.I,
+)
+TASK_BULLET_RE = re.compile(r"^\s*[›❯▸▶]\s*[○●◉◎✓✗•·]\s+")
+MODAL_ALLOW_RE = re.compile(
+    r"hooks need review|review hooks|permission|allow once|always allow|do you trust|trust this directory",
+    re.I,
+)
+WELCOME_RE = re.compile(
+    r"Welcome to the Antigravity CLI|Select login method|Welcome to Codex|Resume a previous session|"
+    r"Select a workspace|Choose a workspace|Trust this directory|Do you trust the contents"
+)
+RISKY_RE = re.compile(
+    r"allow|always allow|trust|approve|permission|hooks need review|run command|"
+    r"execute|delete|remove|sudo|bypass|grant|允许|信任|授权|执行命令|批准|全部信任|删除",
+    re.I,
+)
+RULE_RE = re.compile(r"^[─━╭╮╰╯┌┐└┘├┤┬┴┼=\-\s]+$")
 
 
-def panels():
-    # Only window metadata is queried. Do not collect terminal output.
-    proc = subprocess.run(
-        ["/usr/bin/tmux", "-L", "pane-beacon", "list-panes", "-a", "-F",
-         "#{window_name}\t#{pane_dead}\t#{pane_current_command}"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1)
-    return set(proc.stdout.splitlines()) if proc.returncode == 0 else set()
+def _first_id(data, *keys):
+    for k in keys:
+        v = data.get(k)
+        if isinstance(v, str) and ID.fullmatch(v):
+            return v
+    return None
 
 
-def snapshot(boot):
-    _, folder = locations()
-    active = panels()
-    now = int(time.time())
-    rows = []
-    for item in folder.iterdir():
-        match = re.fullmatch(r"(AGY|Codex)-([0-9a-f]{16})\.json", item.name)
-        if not match:
-            continue
-        try:
-            attrs = item.lstat()
-            if (not stat.S_ISREG(attrs.st_mode) or attrs.st_size > 512
-                    or attrs.st_uid != os.geteuid() or attrs.st_nlink != 1):
-                continue
-            with item.open("rb") as fp:
-                obj = json.loads(fp.read(513))
-            stamp, state = obj["ts"], obj["state"]
-            if (obj["boot"] != boot or type(stamp) is not int or state not in OUTCOMES
-                    or not now - 86400 <= stamp <= now + 5):
-                continue
-            if stamp < now - 1800 and state in ("working", "pending"):
-                state = "unknown"
-            tool, key = match.groups()
-            rows.append((stamp, tool, key[:8], state))
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            continue
-    print("PANEBEACON1")
-    for tool in TOOLS:
-        found = f"{tool}\t0\t{tool.lower()}" in active
-        print("panel", tool, int(found), sep="\t")
-    for stamp, tool, short, state in sorted(rows, reverse=True)[:8]:
-        print("event", tool, short, state, stamp, sep="\t")
+def _clean_text(s, limit):
+    if not isinstance(s, str):
+        return ""
+    out = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    out = re.sub(r"\s+", " ", out).strip()
+    if len(out) > limit:
+        out = out[: limit - 1].rstrip() + "…"
+    return out
 
 
-def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in (*TOOLS, "snapshot"):
-        return 2
-    mode = sys.argv[1]
+def _strip_box(ln):
+    s = ln.strip()
+    if len(s) >= 2 and s[0] in "│┃" and s[-1] in "│┃":
+        return s[1:-1]
+    return ln
+
+
+def _tmux_sock():
+    sock = os.getenv("PANE_BEACON_SOCKET", "pane-beacon").strip() or "pane-beacon"
+    if not SOCK_RE.fullmatch(sock):
+        return "pane-beacon"
+    return sock
+
+
+def _find_agent_panes(sock=None):
+    sock = sock or _tmux_sock()
     try:
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        if mode == "snapshot":
-            snapshot(boot)
+        r = subprocess.run(
+            [
+                "/usr/bin/tmux",
+                "-L",
+                sock,
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_attached}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if r.returncode != 0:
+        return {}
+    candidates = {}
+    for raw in r.stdout.splitlines():
+        parts = raw.split("|")
+        if len(parts) != 6:
+            continue
+        att_s, act_s, pane_id, win, dead, cmd = parts
+        if dead != "0" or not PANE_RE.fullmatch(pane_id):
+            continue
+        if (win, cmd) not in {("Codex", "codex"), ("AGY", "agy")}:
+            continue
+        try:
+            att = int(att_s)
+        except ValueError:
+            att = 0
+        try:
+            act = int(act_s)
+        except ValueError:
+            act = 0
+        candidates.setdefault(win, []).append((-att, -act, pane_id))
+    picked = {}
+    for win, items in candidates.items():
+        items.sort()
+        picked[win] = items[0][2]
+    return picked
+
+
+def _capture_pane(sock, pane_id):
+    try:
+        r = subprocess.run(
+            ["/usr/bin/tmux", "-L", sock, "capture-pane", "-p", "-t", pane_id],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=0.8,
+        )
+        if r.returncode != 0:
+            return None
+        return r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _extract_active_view(screen, agent):
+    lines = screen.splitlines()
+    non_empty = [ln for ln in lines if ln.strip()]
+    bottom_lines = non_empty[-3:]
+    bottom_left = "\n".join(ln.split("│", 1)[0] for ln in bottom_lines)
+    top = "\n".join(non_empty[:4])
+    in_welcome = bool(WELCOME_RE.search(screen))
+    if agent == "AGY":
+        in_layer2 = bool(
+            re.search(
+                r"(?:^|[\s·])(?:alt|option)\+\]\s+(?:chat|split)(?:$|[\s·])",
+                bottom_left,
+                re.I,
+            )
+        )
+    else:
+        in_layer2 = (
+            ("^x a focus Command Center" not in bottom_left)
+            and (not in_welcome)
+            and (not re.search(r"(esc\s+cancel|rename)", bottom_left, re.I))
+            and (("command center" in top.lower()) or ("? help" in bottom_left))
+        )
+
+    right_lines = None
+    if len(non_empty) >= 4:
+        max_w = max(len(ln) for ln in non_empty)
+        lo = int(max_w * 0.15)
+        hi = int(max_w * 0.65)
+        counts = {}
+        for ln in non_empty:
+            for c in range(lo, min(len(ln), hi + 1)):
+                if ln[c] == "│":
+                    counts[c] = counts.get(c, 0) + 1
+        if counts:
+            best_col, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+            if best_cnt >= len(non_empty) * 0.4:
+                right_lines = [ln[best_col + 1 :] if len(ln) > best_col + 1 else "" for ln in lines]
+
+    return {
+        "in_welcome": in_welcome,
+        "in_layer2": in_layer2,
+        "lines": lines,
+        "right_lines": right_lines,
+    }
+
+
+def _make_prompt(agent, mode, title, options, cur):
+    clean_title = _clean_text(title, 84)
+    clean_opts = []
+    for idx, (key, label) in enumerate(options):
+        cl = _clean_text(label, 76)
+        if not cl:
+            cl = str(key)
+        clean_opts.append({"index": idx, "key": str(key), "label": cl})
+    if not clean_opts:
+        return None
+    if cur < 0 or cur >= len(clean_opts):
+        cur = 0
+    combined = clean_title + " " + " ".join(o["label"] for o in clean_opts)
+    risky = bool(RISKY_RE.search(combined))
+    digest = hashlib.sha256(
+        json.dumps([agent, mode, clean_title, [o["label"] for o in clean_opts]], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:12]
+    return {
+        "tool": agent,
+        "hash": digest,
+        "mode": mode,
+        "risky": risky,
+        "cur": cur,
+        "title": clean_title or "请选择",
+        "options": clean_opts,
+    }
+
+
+def _find_title(tail, start_idx):
+    for i in range(start_idx - 1, max(-1, start_idx - 5), -1):
+        cand = tail[i].strip()
+        if not cand or RULE_RE.fullmatch(cand):
+            continue
+        if PROMPT_HINT_RE.search(cand):
+            continue
+        if EMPTY_INPUT_RE.fullmatch(cand):
+            continue
+        return cand
+    return ""
+
+
+def _parse_prompt_lines(raw_lines, agent):
+    tail = [_strip_box(ln).rstrip() for ln in raw_lines[-35:]]
+    ne_positions = [i for i, ln in enumerate(tail) if ln.strip() and not RULE_RE.fullmatch(ln)]
+    if not ne_positions:
+        return None
+    pos_to_ne_rank = {pos: rank for rank, pos in enumerate(ne_positions)}
+    total_ne = len(ne_positions)
+
+    def has_hint_after(line_idx, max_lines=6):
+        end = min(len(tail), line_idx + 1 + max_lines)
+        for j in range(line_idx + 1, end):
+            if PROMPT_HINT_RE.search(tail[j]) and not LIST_CHROME_RE.search(tail[j]):
+                return True
+        return False
+
+    def has_empty_input_after(line_idx):
+        for j in range(line_idx + 1, len(tail)):
+            if EMPTY_INPUT_RE.fullmatch(tail[j]):
+                return True
+        return False
+
+    # Pattern A1: Ascending numbered rows 1..6 (cursor or explicit selection hint)
+    parsed_num = {}
+    for pos in ne_positions:
+        ln = tail[pos]
+        m = CURSOR_NUM_RE.match(ln)
+        if m:
+            parsed_num[pos] = (int(m.group("num")), m.group("cur"), m.group("label"))
+            continue
+        m = PLAIN_NUM_RE.match(ln)
+        if m:
+            parsed_num[pos] = (int(m.group("num")), None, m.group("label"))
+
+    best_run = None
+    for idx_r, start_pos in enumerate(ne_positions):
+        info = parsed_num.get(start_pos)
+        if not info or info[0] != 1:
+            continue
+        run = [(start_pos, info[0], info[1], info[2])]
+        expect = 2
+        j = idx_r + 1
+        while j < total_ne and expect <= 6:
+            p = ne_positions[j]
+            nxt = parsed_num.get(p)
+            if nxt and nxt[0] == expect:
+                run.append((p, nxt[0], nxt[1], nxt[2]))
+                expect += 1
+                j += 1
+                continue
+            # Allow at most 1 short indented continuation line between consecutive numbered items
+            if j + 1 < total_ne and not EMPTY_INPUT_RE.fullmatch(tail[p]):
+                p2 = ne_positions[j + 1]
+                nxt2 = parsed_num.get(p2)
+                if nxt2 and nxt2[0] == expect and (tail[p].startswith("  ") or tail[p].startswith("\t")):
+                    run.append((p2, nxt2[0], nxt2[1], nxt2[2]))
+                    expect += 1
+                    j += 2
+                    continue
+            break
+        if len(run) < 2:
+            continue
+        last_pos = run[-1][0]
+        if total_ne - pos_to_ne_rank[last_pos] > 10:
+            continue
+        hint = has_hint_after(last_pos, 6)
+        empty_below = has_empty_input_after(last_pos)
+        cursors = [(k, item[2]) for k, item in enumerate(run) if item[2] is not None]
+        if len(cursors) == 1:
+            cur_idx, cur_ch = cursors[0]
+            # Bare '>' can appear in markdown quotes; require a prompt hint if it's bare '>'
+            if cur_ch == ">" and not hint:
+                continue
+            if empty_below and not hint:
+                continue
+            mode = "cursor"
+            cur = cur_idx
+        elif len(cursors) == 0 and hint:
+            mode = "number"
+            cur = 0
         else:
-            record(mode, boot)
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
-        if mode == "snapshot":
-            return 1
-    if mode != "snapshot":
-        print("{}")
-    return 0
+            continue
+        best_run = (run, mode, cur)
+
+    if best_run is not None:
+        run, mode, cur = best_run
+        title = _find_title(tail, run[0][0])
+        options = [(str(item[1]), item[3]) for item in run]
+        return _make_prompt(agent, mode, title, options, cur)
+
+    # Pattern A2: Non-numbered cursor menu (requires explicit navigation/confirm hint below)
+    for idx_r in range(total_ne - 1, -1, -1):
+        pos = ne_positions[idx_r]
+        if LIST_CHROME_RE.search(tail[pos]) or not PROMPT_HINT_RE.search(tail[pos]):
+            continue
+        # Inspect up to 6 non-empty lines immediately above this hint line
+        block_end = idx_r
+        block_start = max(0, idx_r - 6)
+        block = ne_positions[block_start:block_end]
+        # Trim trailing empty-input lines or very long prose paragraphs
+        short_block = []
+        for bp in reversed(block):
+            txt = tail[bp].strip()
+            if not txt or EMPTY_INPUT_RE.fullmatch(txt):
+                if short_block:
+                    break
+                continue
+            if len(txt) > 76:
+                break
+            short_block.append(bp)
+        short_block.reverse()
+        if len(short_block) < 2:
+            continue
+        cur_matches = [k for k, bp in enumerate(short_block) if CURSOR_ONLY_RE.match(tail[bp])]
+        if len(cur_matches) != 1:
+            continue
+        cur_idx = cur_matches[0]
+        if TASK_BULLET_RE.match(tail[short_block[cur_idx]]):
+            continue
+        # Only keep contiguous options matching either cursor line or concise label
+        last_pos = short_block[-1]
+        if total_ne - pos_to_ne_rank[last_pos] > 10:
+            continue
+        options = []
+        for k, bp in enumerate(short_block):
+            cm = CURSOR_ONLY_RE.match(tail[bp])
+            label = cm.group("label") if cm else tail[bp].strip()
+            options.append((str(k + 1), label))
+        title = _find_title(tail, short_block[0])
+        return _make_prompt(agent, "cursor", title, options, cur_idx)
+
+    # Pattern B: Inline y/n confirmation in last 4 non-empty lines
+    for pos in reversed(ne_positions[-4:]):
+        ln = tail[pos].strip()
+        if YN_RE.search(ln):
+            return _make_prompt(agent, "yn", ln, [("y", "是 (y)"), ("n", "否 (n)")], 0)
+
+    return None
+
+
+def parse_prompt(screen, agent):
+    if not isinstance(screen, str) or not screen.strip():
+        return None
+    view = _extract_active_view(screen, agent)
+    if view["in_layer2"] and not MODAL_ALLOW_RE.search(screen):
+        return None
+    if view["right_lines"] is not None:
+        pr = _parse_prompt_lines(view["right_lines"], agent)
+        if pr is not None:
+            return pr
+    return _parse_prompt_lines(view["lines"], agent)
+
+
+def record(agent):
+    data = json.loads(sys.stdin.buffer.read(8 * 1024 * 1024 + 1))
+    if not isinstance(data, dict):
+        return
+    if agent == "AGY":
+        sid = _first_id(data, "conversationId", "sessionId", "session_id")
+        root = data.get("rootConversationId")
+        if isinstance(root, str) and root and sid and root != sid:
+            return
+        event = data.get("hookEventName")
+        reason = data.get("terminationReason")
+        if event == "PreInvocation":
+            status = "working"
+        elif event == "Stop":
+            if reason == "USER_CANCELED":
+                status = "interrupted"
+            elif reason in (
+                "ERROR",
+                "MAX_INVOCATIONS",
+                "MAX_FORCED_INVOCATIONS",
+                "MAX_TOKEN_BUDGET_EXCEEDED",
+            ):
+                status = "error"
+            elif data.get("fullyIdle") is False or data.get("continuationActive") is True:
+                status = "pending"
+            elif (
+                reason in ("NO_TOOL_CALL", "INJECTED_RESPONSE", "TERMINAL_STEP_TYPE")
+                or data.get("fullyIdle") is True
+            ):
+                status = "reply"
+            else:
+                status = "ended"
+        else:
+            return
+    else:
+        sid = _first_id(data, "session_id", "sessionId", "thread_id", "conversation_id")
+        event = data.get("hook_event_name")
+        if event == "UserPromptSubmit":
+            status = "working"
+        elif event == "PermissionRequest":
+            status = "pending"
+        elif event == "Interrupt":
+            status = "interrupted"
+        elif event == "Stop":
+            if data.get("error"):
+                status = "error"
+            elif data.get("interrupted"):
+                status = "interrupted"
+            else:
+                status = "reply"
+        else:
+            return
+
+    if not isinstance(sid, str) or not ID.fullmatch(sid):
+        return
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(sid.encode()).hexdigest()[:16]
+    out = {"boot": BOOT, "state": status, "ts": int(time.time())}
+    fd, name = tempfile.mkstemp(prefix=".event-", dir=STATE)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(out, f, separators=(",", ":"))
+        try:
+            os.chmod(name, 0o600)
+        except OSError:
+            pass
+        os.replace(name, STATE / f"{agent}-{key}.json")
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def snapshot():
+    sock = _tmux_sock()
+    panes = _find_agent_panes(sock)
+    now = int(time.time())
+    print("PANEBEACON1")
+    for agent in sorted(AGENTS):
+        print(f"panel\t{agent}\t{int(agent in panes)}")
+    latest = []
+    if STATE.is_dir():
+        for p in STATE.iterdir():
+            match = FILE.fullmatch(p.name)
+            if not match or not p.is_file() or p.is_symlink():
+                continue
+            try:
+                with p.open() as f:
+                    item = json.loads(f.read(512))
+                ts, state = item["ts"], item["state"]
+                if (
+                    type(ts) is not int
+                    or not now - 86400 <= ts <= now + 5
+                    or state not in STATES
+                ):
+                    continue
+                same_boot = item.get("boot") == BOOT
+                if state in ACTIVE_STATES:
+                    if not same_boot:
+                        continue
+                    if ts < now - 1800:
+                        state = "unknown"
+                agent, key = match.groups()
+                latest.append((ts, agent, key, state))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    for ts, agent, key, state in sorted(latest, reverse=True)[:8]:
+        print(f"event\t{agent}\t{key[:8]}\t{state}\t{ts}")
+
+    for agent in sorted(AGENTS):
+        pane_id = panes.get(agent)
+        if not pane_id:
+            continue
+        screen = _capture_pane(sock, pane_id)
+        if screen is None:
+            continue
+        view = _extract_active_view(screen, agent)
+        pr = parse_prompt(screen, agent)
+        if view["in_welcome"]:
+            ready_ok, reason = 0, "welcome"
+        elif view["in_layer2"] and pr is None:
+            ready_ok, reason = 0, "layer2"
+        else:
+            ready_ok, reason = 1, "ok"
+        print(f"ready\t{agent}\t{ready_ok}\t{reason}")
+        if pr is not None:
+            risky = 1 if pr["risky"] else 0
+            print(f"prompt\t{agent}\t{pr['hash']}\t{pr['mode']}\t{risky}\t{pr['cur']}\t{pr['title']}")
+            for opt in pr["options"]:
+                print(f"opt\t{agent}\t{pr['hash']}\t{opt['index']}\t{opt['key']}\t{opt['label']}")
+
+
+def _tmux_send(sock, pane_id, *args):
+    r = subprocess.run(
+        ["/usr/bin/tmux", "-L", sock, "send-keys", "-t", pane_id, *args],
+        capture_output=True,
+        text=True,
+        timeout=1.0,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("tmux send-keys failed")
+
+
+def _emit_result(ok, message, error=""):
+    print(json.dumps({"ok": bool(ok), "error": error, "message": message}, ensure_ascii=False))
+
+
+def send_action():
+    raw = sys.stdin.buffer.read(4097)
+    if len(raw) > 4096:
+        _emit_result(False, "请求内容过长", "payload_too_large")
+        return
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        _emit_result(False, "请求格式无效", "bad_json")
+        return
+    if not isinstance(req, dict):
+        _emit_result(False, "请求格式无效", "bad_json")
+        return
+    tool = req.get("tool")
+    action = req.get("action")
+    if tool not in AGENTS or action not in ("choice", "cancel", "text"):
+        _emit_result(False, "不支持的操作", "invalid_request")
+        return
+
+    sock = _tmux_sock()
+    panes = _find_agent_panes(sock)
+    pane_id = panes.get(tool)
+    if not pane_id:
+        _emit_result(False, f"{tool} 窗格未打开或已退出", "pane_missing")
+        return
+
+    screen = _capture_pane(sock, pane_id)
+    if screen is None:
+        _emit_result(False, f"无法读取 {tool} 终端状态", "capture_failed")
+        return
+
+    view = _extract_active_view(screen, tool)
+    pr = parse_prompt(screen, tool)
+
+    try:
+        if action == "choice":
+            req_hash = req.get("hash")
+            req_idx = req.get("index")
+            if not isinstance(req_hash, str) or not HASH_RE.fullmatch(req_hash):
+                _emit_result(False, "选项校验失败", "bad_hash")
+                return
+            if type(req_idx) is not int or req_idx < 0:
+                _emit_result(False, "选项编号无效", "bad_index")
+                return
+            if pr is None or pr["hash"] != req_hash or req_idx >= len(pr["options"]):
+                _emit_result(False, "选项已变化，已自动刷新", "stale_prompt")
+                return
+            opt = pr["options"][req_idx]
+            if pr["mode"] == "cursor":
+                delta = req_idx - pr["cur"]
+                key_name = "Down" if delta > 0 else "Up"
+                for _ in range(abs(delta)):
+                    _tmux_send(sock, pane_id, key_name)
+                    time.sleep(0.035)
+                time.sleep(0.04)
+                _tmux_send(sock, pane_id, "Enter")
+            else:
+                _tmux_send(sock, pane_id, "-l", "--", opt["key"])
+                time.sleep(0.04)
+                _tmux_send(sock, pane_id, "Enter")
+            _emit_result(True, f"已选择: {opt['label']}")
+            return
+
+        if action == "cancel":
+            req_hash = req.get("hash")
+            if not isinstance(req_hash, str) or not HASH_RE.fullmatch(req_hash):
+                _emit_result(False, "选项校验失败", "bad_hash")
+                return
+            if pr is None or pr["hash"] != req_hash:
+                _emit_result(False, "选项已变化，已自动刷新", "stale_prompt")
+                return
+            _tmux_send(sock, pane_id, "Escape")
+            _emit_result(True, "已取消当前选择")
+            return
+
+        # action == "text"
+        text = req.get("text")
+        if not isinstance(text, str):
+            _emit_result(False, "回复内容无效", "bad_text")
+            return
+        clean = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+        if not clean:
+            _emit_result(False, "回复内容不能为空", "empty_text")
+            return
+        if len(clean) > 500:
+            _emit_result(False, "简短回复最多 500 字", "text_too_long")
+            return
+        if view["in_welcome"]:
+            _emit_result(False, "请先在 WSL 中完成登录或选择会话", "welcome_screen")
+            return
+        if view["in_layer2"]:
+            _emit_result(False, f"{tool} 当前停在会话列表，请先进入对话", "layer2_focused")
+            return
+        if pr is not None:
+            _emit_result(False, "当前有待选项，请先在上方点击选择", "prompt_active")
+            return
+        _tmux_send(sock, pane_id, "-l", "--", clean)
+        time.sleep(0.08)
+        _tmux_send(sock, pane_id, "Enter")
+        _emit_result(True, f"已发送到 {tool}")
+    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+        _emit_result(False, f"发送到 {tool} 失败", "send_failed")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["snapshot"]:
+        snapshot()
+    elif sys.argv[1:] == ["send"]:
+        send_action()
+    elif len(sys.argv) == 2 and sys.argv[1] in AGENTS:
+        try:
+            record(sys.argv[1])
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        print("{}")

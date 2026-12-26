@@ -10,9 +10,11 @@ import sys
 import tempfile
 
 HASHES = {
-    "bin/pane-beacon": "4af5a70992b7fbb4b23c82ab63e050ff6f3ac2b083b7689c9a3304bbcaffcc23",
-    "lib/pane-beacon/home.py": "1998de1a387f608b8bed02abdaf1572ec31bad0676bcc85e9a476087ece10ba1",
-    "lib/pane-beacon/status.py": "53613f2b42b07e081fe44d8f295be33fae7510b1aee1abec406ceca52a2ee293"
+    "bin/pane-beacon": "1110d3282e602d53c24a47005ac2eb9208aae46e69a36e913a782b22f3e55450",
+    "bin/pane-beacon-tokens": "e6fb220f5ee8df7aa1f05ce4c299801f80549d2dfdf4dfcbc72847ea29cbd200",
+    "lib/pane-beacon/home.py": "2e7a88de46d301fbac302f31bd62d3d2cd388b2f5ce10e6c755ac3c185a2f821",
+    "lib/pane-beacon/status.py": "e16ade75df3f2df8c8f301f3afadf81223e71d9f7b866d0cbef262b313495571",
+    "lib/pane-beacon/bridge.py": "09fe7776f538b8cb6d80fa1a751e552b09b5913e4473f5f4fcb1bf5d59506425"
 }
 ROOT = Path(__file__).resolve().parent / "files"
 HOME = Path(os.environ.get("HOME", ""))

@@ -2,6 +2,9 @@
 source.conf
 source.conf.*
 !source.conf.example
+capsule-prefs.ini
+token-daily.tsv
+*.tmp
 hooks.json
 .env
 .env.*

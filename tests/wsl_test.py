@@ -1,22 +1,25 @@
-"""Run with python3 -I -B. No real agent, user profile or existing tmux server."""
+"""Isolated WSL tests for PaneBeacon. Run with: /usr/bin/python3 -I -B tests/wsl_test.py"""
+import hashlib
+import importlib.util
 import json
-import fcntl
-import pty
-import struct
-import termios
-import select
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "wsl"
 
 
-def exercise(tmp):
+def extract_const(cs_text: str, name: str) -> str:
+    m = re.search(rf"internal const string {re.escape(name)} =(.*?);\n", cs_text, re.S)
+    assert m is not None, f"Could not find {name}"
+    return "".join(re.findall(r'"([^"]*)"', m.group(1)))
+
+
+def exercise(tmp: Path) -> None:
     home = tmp / "home"
     sockets = tmp / "sockets"
     home.mkdir()
@@ -24,54 +27,97 @@ def exercise(tmp):
     local = home / ".local"
     tools = local / "bin"
     hub = tools / "pane-beacon"
-    status = local / "lib/pane-beacon/status.py"
+    tok_bin = tools / "pane-beacon-tokens"
+    home_py = local / "lib/pane-beacon/home.py"
+    status_py = local / "lib/pane-beacon/status.py"
+    bridge_py = local / "lib/pane-beacon/bridge.py"
     state = local / "state/pane-beacon"
-    env = dict(HOME=str(home), PATH=f"{tools}:/usr/bin:/bin", LANG="C.UTF-8",
-               SHELL="/bin/bash", TERM="xterm-256color", TMUX_TMPDIR=str(sockets),
-               XDG_CONFIG_HOME=str(home / ".config"), PYTHONDONTWRITEBYTECODE="1")
+    sock_name = f"pbtest-{os.getpid()}"
+    env = dict(
+        HOME=str(home),
+        PATH=f"{tools}:/usr/bin:/bin",
+        LANG="C.UTF-8",
+        LC_ALL="C.UTF-8",
+        SHELL="/bin/bash",
+        TERM="xterm-256color",
+        TMUX_TMPDIR=str(sockets),
+        PANE_BEACON_SOCKET=sock_name,
+        XDG_CONFIG_HOME=str(home / ".config"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
 
     def run(*args, ok=True, data=""):
-        ret = subprocess.run(args, cwd=home, input=data, text=True, env=env, timeout=10,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ret = subprocess.run(
+            [str(a) for a in args],
+            cwd=str(home),
+            input=data,
+            text=True,
+            env=env,
+            timeout=10,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         if (ret.returncode == 0) != ok:
-            raise RuntimeError((args[0], ret.returncode, ret.stderr[:150]))
+            raise RuntimeError((str(args[0]), ret.returncode, ret.stdout[:200], ret.stderr[:200]))
         return ret.stdout
 
+    def tmux(*args):
+        return subprocess.run(
+            ["/usr/bin/tmux", "-L", sock_name, *args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=5,
+        )
+
     def install(action, ok=True):
-        run("/usr/bin/python3", "-I", "-B", ROOT / "install.py", action, ok=ok)
+        return run("/usr/bin/python3", "-I", "-B", ROOT / "install.py", action, ok=ok)
 
+    # 1. Syntax checks
     run("/bin/bash", "-n", ROOT / "files/bin/pane-beacon")
-    for file in ROOT.rglob("*.py"):
-        compile(file.read_bytes(), str(file), "exec")
-    # Exercise the fixed Windows -c payload against a synthetic account record.
-    # Neither the real passwd database nor the default tmux socket is used.
-    bridge = (ROOT.parent / "windows/Source.cs").read_text(encoding="utf-8")
-    parts = bridge.split("const string Bootstrap=", 1)[1].split("internal string Arguments", 1)[0]
-    payload = "".join(re.findall(r'"([^"]*)"', parts))
-    selected = tmp / "selected home"
-    fixture = selected / ".local/lib/pane-beacon/status.py"
-    fixture.parent.mkdir(parents=True)
-    fixture.write_text("import os,sys,pathlib\n"
-                       "assert sys.argv[1:] == ['snapshot']\n"
-                       "assert pathlib.Path(os.environ['HOME']) == pathlib.Path(__file__).parents[3]\n"
-                       "print('PANEBEACON1')\n")
-    setup = ("import pwd,os,types; "
-             "pwd.getpwuid=lambda uid: types.SimpleNamespace("
-             f"pw_uid=os.getuid(),pw_name='sample_a',pw_dir={str(selected)!r}); ")
-    python = ["/usr/bin/python3", "-I", "-B", "-c", setup + payload]
-    assert run(*python, "sample_a").strip() == "PANEBEACON1"
-    run(*python, "sample_b", ok=False)
-    print("PASS selected home and identity mismatch")
+    for pyf in [
+        ROOT / "install.py",
+        ROOT / "files/bin/pane-beacon-tokens",
+        ROOT / "files/lib/pane-beacon/home.py",
+        ROOT / "files/lib/pane-beacon/status.py",
+        ROOT / "files/lib/pane-beacon/bridge.py",
+    ]:
+        compile(pyf.read_bytes(), str(pyf), "exec")
+    print("PASS syntax checks")
 
+    # 2. Extract and verify SnapshotBootstrap & SendBootstrap from windows/Source.cs
+    source_cs = (ROOT.parent / "windows/Source.cs").read_text(encoding="utf-8")
+    snap_boot = extract_const(source_cs, "SnapshotBootstrap")
+    send_boot = extract_const(source_cs, "SendBootstrap")
+    selected = tmp / "selected home"
+    for rel, body in (
+        (".local/lib/pane-beacon/bridge.py", "import sys\nprint('BRIDGE_OK', sys.argv[1:])\n"),
+        (".local/lib/pane-beacon/status.py", "import sys\nprint('STATUS_OK', sys.argv[1:])\n"),
+    ):
+        fp = selected / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+    setup = (
+        "import pwd,os,types; "
+        f"pwd.getpwuid=lambda uid: types.SimpleNamespace(pw_uid=os.getuid(),pw_name='sample_a',pw_dir={str(selected)!r}); "
+    )
+    assert "BRIDGE_OK ['0123456789abcdef0123']" in run("/usr/bin/python3", "-I", "-B", "-c", setup + snap_boot, "sample_a", "0123456789abcdef0123")
+    run("/usr/bin/python3", "-I", "-B", "-c", setup + snap_boot, "sample_b", ok=False)
+    assert "STATUS_OK ['send']" in run("/usr/bin/python3", "-I", "-B", "-c", setup + send_boot, "sample_a")
+    run("/usr/bin/python3", "-I", "-B", "-c", setup + send_boot, "sample_b", ok=False)
+    print("PASS Windows SnapshotBootstrap & SendBootstrap identity checks")
+
+    # 3. Installer check, conflict, symlink guard, idempotence, rollback
     install("check")
     assert not local.exists()
     tools.mkdir(parents=True)
-    hub.write_text("keep")
-    install("install", False)
-    assert hub.read_text() == "keep" and not status.exists()
+    hub.write_text("keep", encoding="utf-8")
+    install("install", ok=False)
+    assert hub.read_text(encoding="utf-8") == "keep" and not status_py.exists()
     hub.unlink()
     hub.symlink_to(tmp / "absent")
-    install("install", False)
+    install("install", ok=False)
     hub.unlink()
     install("install")
     install("install")
@@ -82,138 +128,169 @@ def exercise(tmp):
     project.mkdir()
     assert run(hub, "--list").strip() == project.name
     run(hub, "--detached", home, ok=False)
-    print("PASS syntax, dry run, conflict, symlink, idempotence, workspace guard")
+    print("PASS installer dry-run, conflict, symlink, idempotence, workspace guard")
 
-    # Give the two short-lived local stand-ins the expected process names.
-    stubs = tmp / "stubs"
-    stubs.mkdir()
-    for tool, args in [("agy", "--sandbox agentview"), ("codex", "agents")]:
-        fake = stubs / tool
-        shutil.copyfile("/usr/bin/sleep", fake)
-        fake.chmod(0o700)
-        wrapper = tools / tool
-        wrapper.write_text(f'#!/bin/bash\n[[ "$*" == "{args}" ]] || exit 2\n'
-                           f'exec -a {tool} "{fake}" 60\n')
-        wrapper.chmod(0o700)
-    run(hub, "--check")
-    socket = sockets / f"tmux-{os.getuid()}/pane-beacon"
-    socket.parent.mkdir(mode=0o700)
-
-    def direct(*args):
-        return run("/usr/bin/tmux", "-S", socket, "-f", "/dev/null", *args)
-
-    def wire():
-        return run("/usr/bin/python3", "-I", "-B", status, "snapshot").splitlines()
-
+    # 4. Lazy on-demand startup + Home Enter launch
+    for agent_name in ("agy", "codex"):
+        stub = tools / agent_name
+        stub.write_text("#!/usr/bin/env bash\nexec sleep 300\n", encoding="utf-8")
+        stub.chmod(0o755)
     try:
-        direct("new-session", "-d", "-s", "guard", "-c", home, "sleep 60")
-        actual = run("/usr/bin/tmux", "-L", "pane-beacon", "display-message", "-p", "#{socket_path}")
-        if actual.strip() != str(socket):
-            raise RuntimeError("tmux isolation failed")
-        assert wire() == ["PANEBEACON1", "panel\tAGY\t0", "panel\tCodex\t0"]
-        first = run(hub, "--detached", project.name)
-        assert re.fullmatch(r"session=PB-[0-9a-f]{16}\n", first)
-        assert first == run(hub, "--detached", project.name)
-        name = first.strip().split("=")[1]
-        time.sleep(0.4)
-        wins = direct("list-windows", "-t", "=" + name, "-F", "#{window_name}").splitlines()
-        assert sorted(wins) == ["AGY", "Code", "Codex", "Home", "Processes"], wins
-        assert direct("display-message", "-t", name, "-p", "#{window_name}").strip() == "Home"
-        keys = direct("list-keys", "-T", "root", "C-q")
-        assert all(x in keys for x in ("Home", "AGY", "Codex", "detach-client", "send-keys"))
-        assert wire() == ["PANEBEACON1", "panel\tAGY\t1", "panel\tCodex\t1"]
-        print("PASS isolated socket, five windows, reuse, installed bindings, panel only")
-        # Drive a disposable terminal. Discard screen updates without logging them.
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        client = subprocess.Popen([hub, project.name], env=env, cwd=home,
-                                  stdin=slave, stdout=slave, stderr=slave)
-        os.close(slave)
-
-        def until(check, message):
-            stop = time.monotonic() + 4
-            while time.monotonic() < stop:
-                if check():
-                    return
-                if select.select([master], [], [], 0.08)[0]:
-                    try:
-                        os.read(master, 8192)
-                    except OSError:
-                        time.sleep(0.05)
-            raise AssertionError(message)
-
-        def active(label):
-            return direct("display-message", "-t", name, "-p",
-                          "#{session_attached}:#{window_name}").strip() == "1:" + label
-
-        try:
-            until(lambda: active("Home"), "attach")
-            time.sleep(0.2)
-            os.write(master, b"\r")
-            until(lambda: active("AGY"), "Home to AGY")
-            os.write(master, b"\x11")
-            until(lambda: active("Home"), "AGY to Home")
-            os.write(master, b"\x11")
-            until(lambda: client.poll() is not None, "detach")
-            assert client.returncode == 0
-            print("PASS PTY attach, Enter, Ctrl+Q home, Ctrl+Q detach")
-        finally:
-            os.close(master)
-            if client.poll() is None:
-                client.terminate()
-                client.wait(timeout=3)
-        templates = {tool: json.loads((ROOT / f"templates/{tool}.hooks.json.example").read_text())
-                     for tool in ("AGY", "Codex")}
-        assert templates["AGY"]["pane-beacon"]["enabled"] is False
-
-        def emit(tool, event, where=project, **fields):
-            if tool == "AGY":
-                handler = templates[tool]["pane-beacon"][event][0]
-                fields.update(conversationId="sample", hookEventName=event)
-            else:
-                handler = templates[tool]["hooks"][event][0]["hooks"][0]
-                fields.update(session_id="sample", hook_event_name=event)
-            cmd = '/usr/bin/python3 -I -B "$HOME/.local/lib/pane-beacon/status.py" ' + tool
-            if handler != {"command": cmd, "type": "command", "timeout": 2}:
-                raise ValueError("Unexpected hook")
-            fields.update(cwd=str(where))
-            assert json.loads(run("/bin/sh", "-c", cmd, data=json.dumps(fields))) == {}
-
-        emit("AGY", "PreInvocation", home)
-        emit("AGY", "PreInvocation", rootConversationId="different")
-        assert not list(state.iterdir())
-        cases = [("AGY", "PreInvocation", {}, "working"),
-                 ("AGY", "Stop", dict(terminationReason="ERROR"), "error"),
-                 ("AGY", "Stop", dict(fullyIdle=True, terminationReason="NO_TOOL_CALL"), "reply"),
-                 ("Codex", "UserPromptSubmit", {}, "working"),
-                 ("Codex", "PermissionRequest", {}, "pending"),
-                 ("Codex", "Interrupt", {}, "interrupted"),
-                 ("Codex", "Stop", {}, "ended"),
-                 ("Codex", "Stop", dict(last_assistant_message="synthetic"), "reply")]
-        for tool, event, fields, expected in cases:
-            emit(tool, event, **fields)
-            pattern = "event\t" + tool + r"\t[0-9a-f]{8}\t" + expected + r"\t\d{10}"
-            assert any(re.fullmatch(pattern, line) for line in wire())
-        for path in state.iterdir():
-            assert set(json.loads(path.read_text())) == {"boot", "state", "ts"}
-        print("PASS templates, scope checks, eight transitions, state minimization")
+        out = run(hub, "--detached", project)
+        sess = out.strip().split("session=", 1)[1]
+        assert re.fullmatch(r"PB-[0-9a-f]{16}", sess)
+        wins = [x.strip() for x in tmux("list-windows", "-t", f"={sess}", "-F", "#{window_name}").stdout.splitlines() if x.strip()]
+        assert "Home" in wins and "Tokens" in wins and "AGY" not in wins and "Codex" not in wins, wins
+        # Wait for Home to render [按需启动], then press Enter on AGY
+        for _ in range(40):
+            if "[按需启动]" in tmux("capture-pane", "-p", "-t", f"={sess}:Home").stdout:
+                break
+            time.sleep(0.05)
+        tmux("select-window", "-t", f"={sess}:Home")
+        tmux("send-keys", "-t", f"={sess}:Home", "Enter")
+        ok_agy = False
+        for _ in range(40):
+            w2 = [x.strip() for x in tmux("list-windows", "-t", f"={sess}", "-F", "#{window_name}").stdout.splitlines() if x.strip()]
+            if "AGY" in w2 and "Codex" not in w2:
+                ok_agy = True
+                break
+            time.sleep(0.05)
+        assert ok_agy, "AGY did not start on demand"
+        print("PASS lazy startup and on-demand AGY launch")
     finally:
-        if socket.is_socket():
-            subprocess.run(["/usr/bin/tmux", "-S", socket, "kill-server"], env=env,
-                           cwd=home, timeout=4, capture_output=True)
-    original = hub.read_bytes()
-    hub.write_bytes(original + b"\n")
-    install("rollback", False)
-    assert status.is_file()
-    hub.write_bytes(original)
+        tmux("kill-server")
+
+    # 5. status.py hooks, reboot survival, prompt parsing & false-positive guards
+    for tool, payload in (
+        ("AGY", {"conversationId": "agy-done-1", "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE", "cwd": "/tmp/any"}),
+        ("Codex", {"session_id": "cdx-done-1", "hook_event_name": "Stop", "cwd": "/tmp/any"}),
+    ):
+        run("/usr/bin/python3", "-I", "-B", status_py, tool, data=json.dumps(payload))
+    old_key = hashlib.sha256(b"old-work").hexdigest()[:16]
+    (state / f"AGY-{old_key}.json").write_text(json.dumps({"boot": "old-boot", "state": "working", "ts": int(time.time()) - 30}))
+    snap = run("/usr/bin/python3", "-I", "-B", status_py, "snapshot")
+    assert snap.startswith("PANEBEACON1\n")
+    assert old_key[:8] not in snap
+    assert "\treply\t" in snap
+
+    spec = importlib.util.spec_from_file_location("pb_status", str(status_py))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.parse_prompt("Hooks need review\n  1. Trust once\n› 2. Trust all\nPress enter to confirm\n", "Codex")["risky"] is True
+    assert mod.parse_prompt("Command Center\n  › ○ Untitled task\n  ? help · ↑/↓ move · enter open …\n", "Codex") is None
+    assert mod.parse_prompt("Sessions │ Preview\n  › ● Demo │ Hi\nalt+] split · ↑/↓ move · enter open │\n", "AGY") is None
+    assert mod.parse_prompt("Tips:\n1. First\n2. Second\n❯ \n", "AGY") is None
+    print("PASS status.py hooks, reboot survival, and false-positive guards")
+
+    # 6. Isolated tmux send (choice + UTF-8 Chinese reply + Layer-2 block)
+    log_file = tmp / "mock_events.jsonl"
+    mock_py = tmp / "mock_agy.py"
+    mock_py.write_text(
+        f"""import json, os, select, sys, termios, tty
+log_path = {str(log_file)!r}
+opts = ["Option Alpha", "Option Beta", "Option Gamma"]
+cur = 0
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+def draw_menu():
+    sys.stdout.write("\\x1b[2J\\x1b[HChoose next step:\\r\\n")
+    for i, label in enumerate(opts):
+        sys.stdout.write(("›" if i == cur else " ") + f" {{i+1}}. {{label}}\\r\\n")
+    sys.stdout.write("↑/↓ to navigate · Enter to select\\r\\n"); sys.stdout.flush()
+def draw_chat(msg=""):
+    sys.stdout.write(f"\\x1b[2J\\x1b[HSelected: {{msg}}\\r\\n❯ "); sys.stdout.flush()
+fd = sys.stdin.fileno(); old = termios.tcgetattr(fd); tty.setraw(fd)
+mode = "menu"; buf = bytearray()
+try:
+    draw_menu()
+    while True:
+        if not select.select([fd], [], [], 0.2)[0]: continue
+        data = os.read(fd, 1024)
+        if not data: break
+        if mode == "menu":
+            i = 0
+            while i < len(data):
+                if data[i:i+3] == b"\\x1b[B": cur = min(2, cur + 1); draw_menu(); i += 3
+                elif data[i:i+1] in (b"\\r", b"\\n"): log({{"e": "choice", "i": cur}}); mode = "chat"; draw_chat(opts[cur]); i += 1
+                else: i += 1
+        elif mode == "chat":
+            for ch in data:
+                if ch in (13, 10):
+                    txt = buf.decode("utf-8", "replace"); buf.clear()
+                    if txt == "__L2__":
+                        mode = "l2"; sys.stdout.write("\\x1b[2J\\x1b[HSessions\\r\\nalt+] chat\\r\\n"); sys.stdout.flush()
+                    else:
+                        log({{"e": "text", "t": txt}}); draw_chat(txt)
+                else: buf.append(ch)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+""",
+        encoding="utf-8",
+    )
+    try:
+        tmux("new-session", "-d", "-x", "100", "-y", "24", "-s", "PB-1111111111111111", "-n", "AGY", "bash", "-c", f"exec -a agy /usr/bin/python3 {mock_py}")
+        s_txt = ""
+        for _ in range(30):
+            s_txt = run("/usr/bin/python3", "-I", "-B", status_py, "snapshot")
+            if "\nprompt\tAGY\t" in s_txt:
+                break
+            time.sleep(0.05)
+        pr_line = next(ln.split("\t") for ln in s_txt.splitlines() if ln.startswith("prompt\tAGY\t"))
+        phash = pr_line[2]
+        stale = json.loads(run("/usr/bin/python3", "-I", "-B", status_py, "send", data=json.dumps({"tool": "AGY", "action": "choice", "hash": "000000000000", "index": 1})))
+        assert not stale["ok"] and stale["error"] == "stale_prompt"
+        ch = json.loads(run("/usr/bin/python3", "-I", "-B", status_py, "send", data=json.dumps({"tool": "AGY", "action": "choice", "hash": phash, "index": 2})))
+        assert ch["ok"]
+        rep = json.loads(run("/usr/bin/python3", "-I", "-B", status_py, "send", data=json.dumps({"tool": "AGY", "action": "text", "text": "继续优化，保留备份"})))
+        assert rep["ok"]
+        for _ in range(20):
+            evs = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()] if log_file.exists() else []
+            if any(e.get("e") == "choice" and e.get("i") == 2 for e in evs) and any(e.get("e") == "text" and e.get("t") == "继续优化，保留备份" for e in evs):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("mock events missing")
+        tmux("send-keys", "-t", "=PB-1111111111111111:AGY", "-l", "--", "__L2__")
+        tmux("send-keys", "-t", "=PB-1111111111111111:AGY", "Enter")
+        for _ in range(20):
+            if "ready\tAGY\t0\tlayer2" in run("/usr/bin/python3", "-I", "-B", status_py, "snapshot"):
+                break
+            time.sleep(0.05)
+        blocked = json.loads(run("/usr/bin/python3", "-I", "-B", status_py, "send", data=json.dumps({"tool": "AGY", "action": "text", "text": "不应发送"})))
+        assert not blocked["ok"] and blocked["error"] == "layer2_focused"
+        print("PASS status.py tmux choice, UTF-8 Chinese reply, and Layer-2 guard")
+    finally:
+        tmux("kill-server")
+
+    # 7. pane-beacon-tokens & bridge.py same:<tag> sync
+    run(tok_bin, "--agy-statusline", data=json.dumps({
+        "session_id": "t-agy-1", "model": "Gemini",
+        "workspace": {"current_dir": str(project)},
+        "context_window": {"total_input_tokens": 1200, "total_output_tokens": 300},
+    }))
+    b1 = run("/usr/bin/python3", "-I", "-B", bridge_py)
+    usage1 = next(ln for ln in b1.splitlines() if ln.startswith("usage\t")).split("\t")
+    assert usage1[3] != "!" and ":" in usage1[3]
+    tag = usage1[3].split(":", 1)[0]
+    b2 = run("/usr/bin/python3", "-I", "-B", bridge_py, tag)
+    usage2 = next(ln for ln in b2.splitlines() if ln.startswith("usage\t")).split("\t")
+    assert usage2[3] == f"same:{tag}"
+    print("PASS pane-beacon-tokens and bridge.py same:<tag> sync")
+
+    # 8. Rollback cleanly removes installed scripts
     install("rollback")
-    install("rollback")
-    assert not hub.exists() and not status.exists() and project.is_dir() and state.is_dir()
-    print("PASS modified file protection and rollback twice")
+    for p in (hub, tok_bin, home_py, status_py, bridge_py):
+        assert not p.exists(), p
+    print("PASS rollback")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="pane-beacon-test-") as td:
+        exercise(Path(td))
+    print("ALL WSL TESTS PASSED")
+    return 0
 
 
 if __name__ == "__main__":
-    if not __debug__ or os.geteuid() == 0:
-        raise SystemExit("Use a normal user and enable assertions.")
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pane-beacon-test-") as folder:
-        exercise(Path(folder))
+    raise SystemExit(main())

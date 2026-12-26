@@ -1,79 +1,622 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "${HOME:?HOME required}"
 export PATH="$HOME/.local/bin:/usr/bin:/bin"
-[[ $HOME == /* && -O "$HOME" && "$HOME" == "$(realpath -e -- "$HOME")" ]] || exit 2
-work="$HOME/work"
-[[ -d "$work" && ! -L "$work" ]] || { echo "Run the installer first." >&2; exit 2; }
-lib="$HOME/.local/lib/pane-beacon"
-mode=attach
-case ${1:-} in
-  --help|-h) echo 'pane-beacon [--detached] [project] | --list | --preview | --check'; exit ;;
-  --list) find "$work" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | LC_ALL=C sort; exit ;;
-  --preview) exec /usr/bin/python3 -I -B "$lib/home.py" --preview ;;
-  --check) for cmd in tmux python3 watch ps agy codex; do command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }; done
-           echo 'PaneBeacon: tools found (login not checked)'; exit ;;
-  --detached) mode=detached; shift ;;
-  -*) exit 2 ;;
-esac
-(( $# <= 1 )) || exit 2
-if [[ $mode == attach && -n ${TMUX:-} ]]; then
-  echo '请从 tmux 外的终端进入 PaneBeacon。' >&2; exit 2
-fi
-case ${1:-} in
-  '') case $PWD in "$work"|"$work"/*) target=$PWD ;; *) target=$work ;; esac ;;
-  /*|.|..|./*|../*) target=$1 ;;
-  *) target=$work/$1 ;;
-esac
-target=$(realpath -e -- "$target")
-[[ -d $target ]] || exit 2
-case $target in
-  "$work") project=$work ;;
-  "$work"/*) rel=${target#"$work"/}; project="$work/${rel%%/*}" ;;
-  *) echo '项目必须在 ~/work 内。' >&2; exit 2 ;;
-esac
-# tmux interprets format strings in start-directory arguments.
-[[ $project != *'#'* && $project != *[[:cntrl:]]* ]] || exit 2
-key=$(printf '%s' "$project" | sha256sum)
-session="PB-${key:0:16}"
-mux=(/usr/bin/tmux -L pane-beacon -f /dev/null)
-tm() { "${mux[@]}" "$@"; }
-agy=$(type -P agy) || { echo 'Missing agy' >&2; exit 1; }
-codex=$(type -P codex) || { echo 'Missing codex' >&2; exit 1; }
-created=0
-code=(/bin/bash --noprofile --norc -c '
-  if command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false status --short --branch
-  else
-    ls -la
+root=$(realpath -e "$HOME/work")
+usage() { printf '%s\n' '用法: pane-beacon [项目目录] | pane-beacon --list | pane-beacon --tokens [参数] | pane-beacon --preview | pane-beacon --restart-agents [项目目录] | pane-beacon --check' '只管理 ~/work 内的项目。'; }
+handle_ctrl_q() {
+  local sock="${1:-}" sess="${2:-}" win="${3:-}" pane="${4:-}" in_mode="${5:-0}"
+  [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 0
+  [[ $sess =~ ^PB-[a-f0-9]{16}$ ]] || return 0
+  [[ $pane =~ ^%[0-9]+$ ]] || return 0
+  local hmux=(tmux -L "$sock")
+  "${hmux[@]}" set-option -gq "@pb_pseq_${pane#%}" "cancel-$$" >/dev/null 2>&1 || true
+  if [[ $in_mode == 1 ]]; then
+    "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+    return 0
   fi
-  exec /bin/bash --noprofile --norc -i
-')
-if ! tm has-session -t "=$session" 2>/dev/null; then
-  tm new-session -d -s "$session" -n Code -c "$project" "${code[@]}"
-  created=1
-fi
-tm set-window-option -g automatic-rename off
-ensure() {
-  local label=$1
-  shift
-  if ! tm list-windows -t "=$session" -F '#{window_name}' | grep -Fx "$label" >/dev/null; then
-    tm new-window -d -t "=$session:" -n "$label" -c "$project" "$@"
+  local screen bottom bottom_left top
+  screen=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+  bottom=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+  bottom_left=$(printf '%s\n' "$bottom" | sed 's/│.*//')
+  top=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { m = (n < 4 ? n : 4); for (i = 1; i <= m; i++) print lines[i] }')
+
+  if [[ $win == AGY ]]; then
+    # AGY native Agent View (v1.6.1+ / v1.6.3):
+    # Strict 3-layer Ctrl+Q return (replaces manual Alt+[ for Layer 3 -> Layer 2):
+    #   Layer 3 (selected conversation: split RIGHT focused "Alt+[ list", OR full-screen
+    #     conversation-only on narrow terminal / hidden sidebar)
+    #     -> send unambiguous CSI u Alt+[ (\x1b[91;3u) to return to Layer 2 (Agent session directory)
+    #   Layer 2 (Agent session directory: split LEFT focused "Alt+] chat", or list-only "Alt+] split",
+    #     or unauthenticated login screen)
+    #     -> return to Layer 1 (PaneBeacon Home)
+    #   Layer 1 (PaneBeacon Home) -> detach current client (handled directly by tmux bind-key)
+    if printf '%s\n' "$bottom_left" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\[[[:space:]]+list($|[[:space:]·])'; then
+      "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+      return 0
+    fi
+    if printf '%s\n' "$bottom_left" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\][[:space:]]+(chat|split)($|[[:space:]·])'; then
+      "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+      return 0
+    fi
+    if printf '%s\n' "$screen" | grep -Eq 'Welcome to the Antigravity CLI|Select login method'; then
+      "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+      return 0
+    fi
+    # Full-screen conversation-only (Layer 3 without visible split sidebar):
+    # Send CSI u Alt+[ (\x1b[91;3u) and check briefly whether AGY stepped back to Layer 2.
+    # If AGY first reveals split with RIGHT still focused ("Alt+[ list"), send one more
+    # CSI u Alt+[ so a single Ctrl+Q from Layer 3 lands cleanly on Layer 2 (session directory).
+    # If no Layer-2 transition occurs (e.g. non-conversation modal), fall back safely to Home.
+    "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+    local after after_bottom after_bl i
+    for i in 1 2 3 4; do
+      sleep 0.05
+      after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+      after_bottom=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+      after_bl=$(printf '%s\n' "$after_bottom" | sed 's/│.*//')
+      if printf '%s\n' "$after_bl" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\][[:space:]]+(chat|split)($|[[:space:]·])'; then
+        return 0
+      fi
+      if printf '%s\n' "$after_bl" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\[[[:space:]]+list($|[[:space:]·])'; then
+        "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+        return 0
+      fi
+    done
+    "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if [[ $win == Codex ]]; then
+    # Codex native Command Center (`codex agents` v0.179.0):
+    # 1) Wide split with RIGHT conversation/composer focused: bottom-left (left of │)
+    #    explicitly renders "^x a focus Command Center".
+    # 2) Narrow single-pane with RIGHT conversation/composer focused: top lines do not
+    #    contain "Command Center", screen is not login ("Welcome to Codex") or resume
+    #    picker ("Resume a previous session"), and composer/chat chrome is visible.
+    if printf '%s\n' "$bottom_left" | grep -Fq '^x a focus Command Center'; then
+      "${hmux[@]}" send-keys -t "$pane" C-x a >/dev/null 2>&1 || true
+      return 0
+    fi
+    if ! printf '%s\n' "$top" | grep -iq 'command center' \
+      && ! printf '%s\n' "$screen" | grep -Eq 'Welcome to Codex|Resume a previous session' \
+      && printf '%s\n' "$screen" | grep -Eq '(─{10,}|← for agents|\? for shortcuts)' \
+      && printf '%s\n' "$screen" | grep -q '›'; then
+      "${hmux[@]}" send-keys -t "$pane" C-x a >/dev/null 2>&1 || true
+      return 0
+    fi
+    "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  "${hmux[@]}" select-window -t "=$sess:Home" >/dev/null 2>&1 || true
+}
+is_agy_layer2() {
+  printf '%s\n' "$1" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\][[:space:]]+(chat|split)($|[[:space:]·])'
+}
+is_codex_layer2() {
+  local screen="$1" bottom_left="$2" top="$3"
+  if printf '%s\n' "$bottom_left" | grep -Fq '^x a focus Command Center'; then
+    return 1
+  fi
+  if printf '%s\n' "$screen" | grep -Eq 'Welcome to Codex|Resume a previous session'; then
+    return 1
+  fi
+  if printf '%s\n' "$bottom_left" | grep -Eiq '(esc[[:space:]]+cancel|rename)'; then
+    return 1
+  fi
+  if printf '%s\n' "$top" | grep -iq 'command center' || printf '%s\n' "$bottom_left" | grep -Fq '? help'; then
+    return 0
+  fi
+  return 1
+}
+handle_ctrl_n() {
+  local sock="${1:-}" sess="${2:-}" win="${3:-}" pane="${4:-}" in_mode="${5:-0}"
+  [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 0
+  [[ $sess =~ ^PB-[a-f0-9]{16}$ ]] || return 0
+  [[ $pane =~ ^%[0-9]+$ ]] || return 0
+  [[ $in_mode == 1 ]] && return 0
+  local hmux=(tmux -L "$sock")
+  "${hmux[@]}" set-option -gq "@pb_pseq_${pane#%}" "cancel-$$" >/dev/null 2>&1 || true
+  "${hmux[@]}" set-option -gqu "@pb_plast_${pane#%}" >/dev/null 2>&1 || true
+  local screen bottom bottom_left top
+  screen=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+  bottom=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+  bottom_left=$(printf '%s\n' "$bottom" | sed 's/│.*//')
+  top=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { m = (n < 4 ? n : 4); for (i = 1; i <= m; i++) print lines[i] }')
+
+  if [[ $win == AGY ]]; then
+    if printf '%s\n' "$screen" | grep -Eq 'Welcome to the Antigravity CLI|Select login method'; then
+      return 0
+    fi
+    if is_agy_layer2 "$bottom_left"; then
+      "${hmux[@]}" send-keys -t "$pane" -l n >/dev/null 2>&1 || true
+      return 0
+    fi
+    # Currently in Layer 3 (split RIGHT focused or full-screen conversation-only):
+    # First move focus to Layer 2 via CSI u Alt+[ (\x1b[91;3u), confirm Layer 2, then press native 'n'.
+    "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+    local i after ab abl sent_second=0
+    for i in 1 2 3 4 5 6 7 8; do
+      sleep 0.05
+      after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+      ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+      abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
+      if is_agy_layer2 "$abl"; then
+        "${hmux[@]}" send-keys -t "$pane" -l n >/dev/null 2>&1 || true
+        return 0
+      fi
+      if [[ $sent_second == 0 ]] && printf '%s\n' "$abl" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\[[[:space:]]+list($|[[:space:]·])'; then
+        sent_second=1
+        "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+      fi
+    done
+    return 0
+  fi
+
+  if [[ $win == Codex ]]; then
+    if printf '%s\n' "$screen" | grep -Eq 'Welcome to Codex|Resume a previous session'; then
+      return 0
+    fi
+    if is_codex_layer2 "$screen" "$bottom_left" "$top"; then
+      "${hmux[@]}" send-keys -t "$pane" -l n >/dev/null 2>&1 || true
+      return 0
+    fi
+    # Currently in Layer 3 (wide or narrow composer): focus Command Center via native ^x a,
+    # confirm Layer 2, then press native 'n' to create a new task without losing current draft.
+    "${hmux[@]}" send-keys -t "$pane" C-x a >/dev/null 2>&1 || true
+    local i after ab abl atop
+    for i in 1 2 3 4 5 6 7 8; do
+      sleep 0.05
+      after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+      ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+      abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
+      atop=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { m = (n < 4 ? n : 4); for (i = 1; i <= m; i++) print lines[i] }')
+      if is_codex_layer2 "$after" "$abl" "$atop"; then
+        "${hmux[@]}" send-keys -t "$pane" -l n >/dev/null 2>&1 || true
+        return 0
+      fi
+    done
+    return 0
   fi
 }
-ensure AGY "$agy" --sandbox agentview
-ensure Codex "$codex" agents
-ensure Code "${code[@]}"
-ensure Processes /usr/bin/watch -n 2 -t -x /usr/bin/ps -u "$(id -u)" -o pid,ppid,etime,pcpu,pmem,comm --sort=-pcpu
-ensure Home /usr/bin/python3 -I -B "$lib/home.py"
-tm set-option -t "$session" status-left-length 16
-tm set-option -t "$session" status-left '#[bold] PaneBeacon '
-tm set-option -t "$session" status-right ' F6 Home | Ctrl+b w '
-for key in h g C-g; do tm bind-key -T prefix "$key" select-window -t :Home; done
-tm bind-key -n F6 select-window -t :Home
-tm bind-key -n C-q if-shell -F '#{||:#{==:#{window_name},AGY},#{||:#{==:#{window_name},Codex},#{==:#{window_name},Home}}}' \
-  'if-shell -F "#{==:#{window_name},Home}" "detach-client" "select-window -t :Home"' \
-  'if-shell -F "#{!=:#{pane_in_mode},1}" "send-keys C-q"'
-if (( created )); then tm select-window -t "=$session:Home"; fi
-if [[ $mode == detached ]]; then printf 'session=%s\n' "$session"; exit; fi
+handle_toggle_preview() {
+  local sock="${1:-}"
+  [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 0
+  local hmux=(tmux -L "$sock")
+  local cur next msg
+  cur=$("${hmux[@]}" show-options -gqv @pb_autopreview 2>/dev/null || true)
+  if [[ -z $cur ]]; then
+    cur=1
+    [[ ${PANE_BEACON_AUTO_PREVIEW:-1} == 0 ]] && cur=0
+  fi
+  if [[ $cur == 0 ]]; then
+    next=1
+    msg="PaneBeacon: 会话自动预览已开启 (Ctrl+b P 切换)"
+  else
+    next=0
+    msg="PaneBeacon: 会话自动预览已关闭 (Ctrl+b P 切换)"
+  fi
+  "${hmux[@]}" set-option -gq @pb_autopreview "$next" >/dev/null 2>&1 || true
+  "${hmux[@]}" display-message -d 1500 "$msg" >/dev/null 2>&1 || true
+}
+handle_preview_sync() {
+  local sock="${1:-}" sess="${2:-}" win="${3:-}" pane="${4:-}" pane_width="${5:-0}"
+  [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 0
+  [[ $sess =~ ^PB-[a-f0-9]{16}$ ]] || return 0
+  [[ $pane =~ ^%[0-9]+$ ]] || return 0
+  [[ $win == AGY || $win == Codex ]] || return 0
+  local hmux=(tmux -L "$sock")
+  local ap
+  ap=$("${hmux[@]}" show-options -gqv @pb_autopreview 2>/dev/null || true)
+  if [[ -z $ap ]]; then
+    ap=1
+    [[ ${PANE_BEACON_AUTO_PREVIEW:-1} == 0 ]] && ap=0
+  fi
+  [[ $ap == 1 ]] || return 0
+  [[ $pane_width =~ ^[0-9]+$ ]] && ((pane_width >= 88)) || return 0
+
+  # Debounce rapid Up/Down navigation so only the resting item triggers preview sync.
+  local seq_key="@pb_pseq_${pane#%}"
+  local last_key="@pb_plast_${pane#%}"
+  local tok="$$-$RANDOM"
+  "${hmux[@]}" set-option -gq "$seq_key" "$tok" >/dev/null 2>&1 || return 0
+  sleep 0.18
+  local cur_tok
+  cur_tok=$("${hmux[@]}" show-options -gqv "$seq_key" 2>/dev/null || true)
+  [[ $cur_tok == "$tok" ]] || return 0
+
+  # Re-verify live pane state after debounce.
+  local pstate
+  pstate=$("${hmux[@]}" display-message -p -t "$pane" '#{window_active}|#{pane_in_mode}|#{pane_width}' 2>/dev/null || true)
+  local w_act p_mode p_w
+  IFS='|' read -r w_act p_mode p_w <<< "$pstate"
+  [[ $w_act == 1 && $p_mode == 0 && $p_w =~ ^[0-9]+$ ]] && ((p_w >= 88)) || return 0
+
+  local screen bottom bottom_left top left_col right_col right_bottom
+  screen=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+  [[ $screen == *'│'* ]] || return 0
+  if printf '%s\n' "$screen" | grep -Eiq 'Hooks need review|Review hooks|Do you trust|Trust this directory|Select a workspace|Choose a workspace|Enter to confirm|Esc to cancel'; then
+    return 0
+  fi
+  bottom=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+  bottom_left=$(printf '%s\n' "$bottom" | sed 's/│.*//')
+  top=$(printf '%s\n' "$screen" | awk 'NF { lines[++n] = $0 } END { m = (n < 4 ? n : 4); for (i = 1; i <= m; i++) print lines[i] }')
+  left_col=$(printf '%s\n' "$screen" | sed 's/│.*//')
+  right_col=$(printf '%s\n' "$screen" | awk 'index($0, "│") { sub(/^[^│]*│/, ""); print }')
+  right_bottom=$(printf '%s\n' "$right_col" | awk 'NF { lines[++n] = $0 } END { s = n - 3; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+
+  if [[ $win == Codex ]]; then
+    is_codex_layer2 "$screen" "$bottom_left" "$top" || return 0
+    printf '%s\n' "$bottom_left" | grep -Fq '? help' || return 0
+    if printf '%s\n' "$left_col" | grep -Eq 'No tasks yet|Task shortcuts|Search ›|Rename ›|All 0([[:space:]]|$)'; then
+      return 0
+    fi
+    local sel_line sel_label
+    sel_line=$(printf '%s\n' "$left_col" | awk '
+      /─{4,}/ { seen = 1; next }
+      seen && /^[[:space:]]*›/ { print; exit }
+    ')
+    [[ -n $sel_line ]] || return 0
+    sel_label=$(printf '%s' "$sel_line" | sed -E 's/^[[:space:]]*›[[:space:]]*//; s/^[○●◉◎✓✗•·][[:space:]]*//; s/[[:space:]]+$//')
+    if [[ -n $sel_label && $sel_label != "Untitled task" ]]; then
+      if printf '%s\n' "$right_bottom" | awk -v pat="· $sel_label" '
+        {
+          pos = index($0, pat)
+          while (pos > 0) {
+            tail = substr($0, pos + length(pat))
+            if (tail == "" || substr(tail, 1, 1) ~ /[[:space:]·│]/) { found = 1; exit }
+            rest = substr($0, pos + length(pat))
+            np = index(rest, pat)
+            pos = (np > 0 ? pos + length(pat) + np - 1 : 0)
+          }
+        }
+        END { exit !found }
+      '; then
+        return 0
+      fi
+    fi
+    cur_tok=$("${hmux[@]}" show-options -gqv "$seq_key" 2>/dev/null || true)
+    [[ $cur_tok == "$tok" ]] || return 0
+    "${hmux[@]}" send-keys -t "$pane" Enter >/dev/null 2>&1 || return 0
+    local i after ab abl
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      sleep 0.025
+      after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+      ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+      abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
+      if printf '%s\n' "$abl" | grep -Fq '^x a focus Command Center'; then
+        "${hmux[@]}" send-keys -t "$pane" C-x a >/dev/null 2>&1 || true
+        return 0
+      fi
+    done
+    return 0
+  fi
+
+  if [[ $win == AGY ]]; then
+    # Strictly require split view with LEFT list focused (layout == 2: "Alt+] chat").
+    # Never trigger on "Alt+] split" (list-only), "Alt+[ list" (right focused), or login.
+    printf '%s\n' "$bottom_left" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\][[:space:]]+chat($|[[:space:]·])' || return 0
+    if printf '%s\n' "$screen" | grep -Eq 'Welcome to the Antigravity CLI|Select login method|EMPTY_LIST: YES'; then
+      return 0
+    fi
+    if printf '%s\n' "$left_col" | grep -Eiq 'No conversations|Search:|Rename:|Delete|Archive|Stop & archive|Shortcuts|esc cancel|\(y/n\)'; then
+      return 0
+    fi
+    if printf '%s\n' "$bottom_left" | grep -Eiq '\b(fold|unfold)\b'; then
+      return 0
+    fi
+    local agy_sel agy_norm last_sel
+    agy_sel=$(printf '%s\n' "$left_col" | awk '/^[[:space:]]*[›▶]/ { print; exit }')
+    [[ -n $agy_sel ]] || return 0
+    # Section-header safety guard: skip fold chevrons and known section headings without pressing Enter.
+    if printf '%s\n' "$agy_sel" | grep -Eq '[▸▾▶▼]'; then
+      return 0
+    fi
+    agy_norm=$(printf '%s' "$agy_sel" | sed -E 's/^[[:space:]]*[›▶][[:space:]]*//; s/[[:space:]]+$//')
+    if printf '%s\n' "$agy_norm" | grep -Eiq '^(Pinned|Needs you|Working|Unread|Recent|Older|Archived|Bots|Team bots|Show more|Load more)([[:space:](0-9]|$)'; then
+      return 0
+    fi
+    last_sel=$("${hmux[@]}" show-options -gqv "$last_key" 2>/dev/null || true)
+    if [[ -n $last_sel && $last_sel == "$agy_norm" ]] && ! printf '%s\n' "$right_col" | grep -Fq 'ACTIVE_SESSION: NONE'; then
+      return 0
+    fi
+    cur_tok=$("${hmux[@]}" show-options -gqv "$seq_key" 2>/dev/null || true)
+    [[ $cur_tok == "$tok" ]] || return 0
+    "${hmux[@]}" send-keys -t "$pane" Enter >/dev/null 2>&1 || return 0
+    # CRITICAL NO-COLLAPSE GUARD:
+    # Only send CSI u Alt+[ (\x1b[91;3u) if AGY actually transitioned to layout 3 ("Alt+[ list").
+    # Never send Alt+[ in layout 2, or split view would collapse into list-only (layout 1).
+    local i after ab abl
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+      sleep 0.03
+      after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
+      ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
+      abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
+      if printf '%s\n' "$abl" | grep -Eiq '(^|[[:space:]·])(alt|option)\+\[[[:space:]]+list($|[[:space:]·])'; then
+        "${hmux[@]}" send-keys -t "$pane" -H 1b 5b 39 31 3b 33 75 >/dev/null 2>&1 || true
+        "${hmux[@]}" set-option -gq "$last_key" "$agy_norm" >/dev/null 2>&1 || true
+        return 0
+      fi
+    done
+    return 0
+  fi
+}
+resolve_agent_bins() {
+  agy_bin=$(command -v agy 2>/dev/null || printf "%s" "$HOME/.local/bin/agy")
+  codex_bin=$(command -v codex 2>/dev/null || printf "%s" "$HOME/.local/bin/codex")
+}
+build_agent_cmds() {
+  local agy_bin codex_bin
+  resolve_agent_bins
+  local tokens_enabled=${PANE_BEACON_TOKENS:-1}
+  local tokens_bin="$HOME/.local/bin/pane-beacon-tokens"
+  if [[ $tokens_enabled != 0 && -x "$tokens_bin" ]]; then
+    local agy_sl_json esc_tok esc_sd
+    agy_sl_json=$(python3 -c 'import json, sys; print(json.dumps({"statusLine": {"type": "command", "command": sys.argv[1] + " --agy-statusline"}}))' "$tokens_bin")
+    agy_cmd=("${agy_bin}" --sandbox --settings "$agy_sl_json" agentview)
+    esc_tok=${tokens_bin//\\/\\\\}
+    esc_tok=${esc_tok//\"/\\\"}
+    codex_mcp_args=(
+      -c 'mcp_servers.pane_beacon_tokens.command="/usr/bin/python3"'
+      -c "mcp_servers.pane_beacon_tokens.args=[\"$esc_tok\",\"--codex-mcp\"]"
+      -c 'tui.status_line_provider={server="pane_beacon_tokens",tool="token_statusline"}'
+    )
+    if [[ -n ${PANE_BEACON_STATE_DIR:-} ]]; then
+      esc_sd=${PANE_BEACON_STATE_DIR//\\/\\\\}
+      esc_sd=${esc_sd//\"/\\\"}
+      codex_mcp_args+=(-c "mcp_servers.pane_beacon_tokens.env={PANE_BEACON_STATE_DIR=\"$esc_sd\"}")
+    fi
+    codex_cmd=("${codex_bin}" agents "${codex_mcp_args[@]}")
+  else
+    agy_cmd=("${agy_bin}" --sandbox agentview)
+    codex_cmd=("${codex_bin}" agents)
+  fi
+}
+ensure_agent_window() {
+  local sock="${1:-}" sess="${2:-}" win="${3:-}" proj="${4:-}"
+  [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 2
+  [[ $sess =~ ^PB-[a-f0-9]{16}$ ]] || return 2
+  [[ $win == AGY || $win == Codex ]] || return 2
+  local resolved
+  resolved=$(realpath -e -- "$proj" 2>/dev/null) || return 2
+  case "$resolved" in "$root"|"$root"/*) ;; *) return 2 ;; esac
+  [[ -d "$resolved" ]] || return 2
+  local hmux=(tmux -L "$sock" -f /dev/null)
+  "${hmux[@]}" has-session -t "=$sess" 2>/dev/null || return 1
+  if "${hmux[@]}" list-windows -t "=$sess" -F '#{window_name}' | grep -Fxq "$win"; then
+    return 0
+  fi
+  local agy_cmd=() codex_cmd=() codex_mcp_args=()
+  build_agent_cmds
+  if [[ $win == AGY ]]; then
+    "${hmux[@]}" new-window -d -t "=$sess:" -n AGY -c "$resolved" "${agy_cmd[@]}"
+  else
+    "${hmux[@]}" new-window -d -t "=$sess:" -n Codex -c "$resolved" "${codex_cmd[@]}"
+  fi
+}
+mode=attach
+restart_agents=0
+case ${1:-} in
+  --help|-h) usage; exit 0 ;;
+  --list) find "$root" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -printf '%f\n' | LC_ALL=C sort; exit 0 ;;
+  --tokens) shift; exec "$HOME/.local/bin/pane-beacon-tokens" --summary "$@" ;;
+  --preview) exec /usr/bin/python3 -I -B "$HOME/.local/lib/pane-beacon/home.py" --preview ;;
+  --check) tmux -V; agy agentview --help >/dev/null 2>&1; codex agents --help >/dev/null; printf 'workspace=%s\n' "$root"; exit 0 ;;
+  --ctrl-q) shift; handle_ctrl_q "$@"; exit 0 ;;
+  --ctrl-n) shift; handle_ctrl_n "$@"; exit 0 ;;
+  --preview-sync) shift; handle_preview_sync "$@"; exit 0 ;;
+  --toggle-preview) shift; handle_toggle_preview "$@"; exit 0 ;;
+  --ensure-window) shift; ensure_agent_window "$@"; exit $? ;;
+  --detached) mode=detached; shift ;;
+  --restart-agents) restart_agents=1; mode=detached; shift ;;
+  -*) usage >&2; exit 2 ;;
+esac
+if (($# > 1)); then usage >&2; exit 2; fi
+cwd=$(realpath -e -- "$PWD" 2>/dev/null || printf '%s' "$PWD")
+case ${1:-} in
+  '')
+    case "$cwd" in
+      "$root"|"$root"/*) target=$cwd ;;
+      *) target=$root ;;
+    esac
+    ;;
+  /*|.|..|./*|../*)
+    target=$(realpath -e -- "$1")
+    ;;
+  *)
+    if [[ -e "$root/$1" ]]; then
+      target=$(realpath -e -- "$root/$1")
+    else
+      target=$(realpath -e -- "$1")
+    fi
+    ;;
+esac
+case "$target" in "$root"|"$root"/*) ;; *) printf '只允许打开 ~/work 内的项目。\n' >&2; exit 2;; esac
+test -d "$target"
+[[ $target != *'#'* && $target != *[[:cntrl:]]* ]] || exit 2
+if [[ "$target" == "$root" ]]; then
+  project=$root
+else
+  rel=${target#"$root"/}
+  top=${rel%%/*}
+  project="$root/$top"
+fi
+socket=${PANE_BEACON_SOCKET:-pane-beacon}
+[[ $socket =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || exit 2
+mux=(tmux -L "$socket" -f /dev/null)
+digest=$(printf %s "$project" | sha256sum)
+session="PB-${digest:0:16}"
+if [[ "$target" != "$project" ]] && ! "${mux[@]}" has-session -t "=$session" 2>/dev/null; then
+  target_digest=$(printf %s "$target" | sha256sum)
+  target_session="PB-${target_digest:0:16}"
+  if "${mux[@]}" has-session -t "=$target_session" 2>/dev/null; then
+    project=$target
+    session=$target_session
+  fi
+fi
+created=0
+code_shell='
+  printf "\n项目: %s\n" "$PWD"
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false status --short --branch
+    printf "\n文件列表：git ls-files -co --exclude-standard | less\n差异：git diff\n"
+  else
+    printf "\n文件和目录：ls -la\n"
+    ls -la
+  fi
+  printf "Ctrl+b g/h 回首页；Ctrl+b T 看 Token；Ctrl+b P 开关预览；Ctrl+b d 暂离（AGY/Codex 内 Ctrl+n 新会话，Ctrl+q 三层返回）。\n"
+  exec bash --noprofile --norc -i
+'
+if ! "${mux[@]}" has-session -t "=$session" 2>/dev/null; then
+  created=1
+  "${mux[@]}" new-session -d -s "$session" -n Code -c "$project" bash -lc "$code_shell"
+  "${mux[@]}" set-window-option -g automatic-rename off
+fi
+has_window() {
+  "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fx "$1" >/dev/null
+}
+tokens_enabled=${PANE_BEACON_TOKENS:-1}
+tokens_bin="$HOME/.local/bin/pane-beacon-tokens"
+agy_cmd=()
+codex_cmd=()
+codex_mcp_args=()
+build_agent_cmds
+eager_agents=${PANE_BEACON_EAGER_AGENTS:-0}
+if [[ $eager_agents == 1 ]]; then
+  if ! has_window AGY; then
+    "${mux[@]}" new-window -d -t "=$session:" -n AGY -c "$project" "${agy_cmd[@]}"
+  fi
+  if ! has_window Codex; then
+    "${mux[@]}" new-window -d -t "=$session:" -n Codex -c "$project" "${codex_cmd[@]}"
+  fi
+fi
+if ! has_window Code; then
+  "${mux[@]}" new-window -d -t "=$session:" -n Code -c "$project" bash -lc "$code_shell"
+fi
+if ! has_window Tokens && [[ -x "$tokens_bin" ]]; then
+  "${mux[@]}" new-window -d -t "=$session:" -n Tokens -c "$project" "$tokens_bin" --tui
+elif [[ -x "$tokens_bin" ]]; then
+  tpanes=$("${mux[@]}" list-panes -t "=$session:Tokens" -F '#{pane_id} #{pane_pid}')
+  if [[ $tpanes =~ ^(%[0-9]+)[[:space:]]([0-9]+)$ ]]; then
+    tp=${BASH_REMATCH[1]}
+    tpid=${BASH_REMATCH[2]}
+    if [[ -r "/proc/$tpid/cmdline" ]] && tr '\000' '\n' < "/proc/$tpid/cmdline" | grep -Fxq -e "$tokens_bin"; then
+      tok_mtime=$(stat -c %Y "$tokens_bin" 2>/dev/null || echo 0)
+      tok_etimes=$(ps -o etimes= -p "$tpid" 2>/dev/null | tr -d '[:space:]')
+      tok_started=0
+      if [[ $tok_etimes =~ ^[0-9]+$ ]]; then
+        tok_started=$(( $(date +%s) - tok_etimes ))
+      fi
+      if [[ $restart_agents == 1 ]] || (( tok_mtime > tok_started )); then
+        "${mux[@]}" respawn-pane -k -t "$tp" -c "$project" "$tokens_bin" --tui
+      fi
+    fi
+  fi
+fi
+# Add on reuse as well as on first launch; do not modify existing agent panes.
+if ! "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fxq Processes; then
+  "${mux[@]}" new-window -d -t "=$session:" -n Processes -c "$project" /usr/bin/watch -n 2 -t -x /usr/bin/ps -u "$(id -u)" -o pid,ppid,etime,pcpu,pmem,comm --sort=-pcpu
+fi
+# PaneBeacon theme; applies only to this dedicated tmux server/session.
+"${mux[@]}" set-option -t "$session" status-interval 2
+"${mux[@]}" set-option -t "$session" status-style 'bg=colour235,fg=colour250'
+"${mux[@]}" set-option -t "$session" status-left-length 20
+"${mux[@]}" set-option -t "$session" status-left '#[bg=colour80,fg=colour235,bold] PaneBeacon #[default] '
+if [[ $tokens_enabled != 0 && -x "$tokens_bin" ]]; then
+  "${mux[@]}" set-option -t "$session" status-right-length 110
+  printf -v status_tok_bin '%q' "$tokens_bin"
+  "${mux[@]}" set-option -t "$session" status-right "#[fg=colour222]#($status_tok_bin --tmux-status) #[fg=colour110]| Ctrl+b P 预览 | Ctrl+b T Tokens | Ctrl+q 返回 "
+else
+  "${mux[@]}" set-option -t "$session" status-right-length 76
+  "${mux[@]}" set-option -t "$session" status-right '#[fg=colour110]Ctrl+b P 开关预览 | Ctrl+b T Tokens | Ctrl+q 返回/暂离 '
+fi
+"${mux[@]}" set-window-option -g window-status-format '#[fg=colour250] #I #W '
+"${mux[@]}" set-window-option -g window-status-current-format '#[fg=colour235,bg=colour222,bold] #I #W #[default]'
+"${mux[@]}" set-window-option -g pane-border-style 'fg=colour238'
+"${mux[@]}" set-window-option -g pane-active-border-style 'fg=colour80'
+if ! "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fxq Home; then
+  "${mux[@]}" new-window -d -t "=$session:" -n Home -c "$project" /usr/bin/python3 -I -B "$HOME/.local/lib/pane-beacon/home.py"
+else
+  # Upgrade our previous passive Home pane only; leave arbitrary panes and agents alone.
+  panes=$("${mux[@]}" list-panes -t "=$session:Home" -F '#{pane_id} #{pane_pid}')
+  if [[ $panes =~ ^(%[0-9]+)[[:space:]]([0-9]+)$ ]]; then
+    hp=${BASH_REMATCH[1]}
+    hpid=${BASH_REMATCH[2]}
+    if [[ -r "/proc/$hpid/cmdline" ]]; then
+      if tr '\000' '\n' < "/proc/$hpid/cmdline" | grep -Fxq -e "$HOME/.local/bin/home-v2.py" -e "$HOME/.local/bin/home-v3.py"; then
+        "${mux[@]}" respawn-pane -k -t "$hp" -c "$project" /usr/bin/python3 -I -B "$HOME/.local/lib/pane-beacon/home.py"
+      elif tr '\000' '\n' < "/proc/$hpid/cmdline" | grep -Fxq -e "$HOME/.local/lib/pane-beacon/home.py"; then
+        home_mtime=$(stat -c %Y "$HOME/.local/lib/pane-beacon/home.py" 2>/dev/null || echo 0)
+        home_etimes=$(ps -o etimes= -p "$hpid" 2>/dev/null | tr -d '[:space:]')
+        home_started=0
+        if [[ $home_etimes =~ ^[0-9]+$ ]]; then
+          home_started=$(( $(date +%s) - home_etimes ))
+        fi
+        if [[ $restart_agents == 1 ]] || (( home_mtime > home_started )); then
+          "${mux[@]}" respawn-pane -k -t "$hp" -c "$project" /usr/bin/python3 -I -B "$HOME/.local/lib/pane-beacon/home.py"
+        fi
+      fi
+    fi
+  fi
+fi
+if ! "${mux[@]}" show-options -gqv @pb_autopreview 2>/dev/null | grep -Eq '^[01]$'; then
+  ap_init=1
+  [[ ${PANE_BEACON_AUTO_PREVIEW:-1} == 0 ]] && ap_init=0
+  "${mux[@]}" set-option -gq @pb_autopreview "$ap_init"
+fi
+"${mux[@]}" bind-key -T prefix h select-window -t ':Home'
+"${mux[@]}" bind-key -T prefix g select-window -t ':Home'
+"${mux[@]}" bind-key -T prefix C-g select-window -t ':Home'
+"${mux[@]}" bind-key -T prefix T select-window -t ':Tokens'
+# F6 only applies to this dedicated pane-beacon tmux server.
+"${mux[@]}" bind-key -n F6 select-window -t ':Home'
+# Ctrl+q 3-layer return on this dedicated pane-beacon tmux server only:
+#   Layer 3 (selected conversation in AGY/Codex, both split RIGHT focused and full-screen/narrow)
+#     -> move back to Layer 2 (same tool's Agent session directory: AGY via CSI u Alt+[; Codex via Ctrl+x a),
+#        keeping session/task/draft intact.
+#   Layer 2 (Agent session directory, copy-mode, or login) -> Layer 1 (PaneBeacon single-column Home).
+#   Tokens -> Layer 1 (PaneBeacon Home).
+#   Layer 1 (PaneBeacon Home) -> detach current client only.
+#   Code/Processes -> pass Ctrl+q through (when not in copy-mode).
+# Preserves native Alt+[, Alt+], Ctrl+x a, Ctrl+b g, Ctrl+b d and never touches global terminal/shell configs.
+printf -v ctrlq_bin '%q' "$HOME/.local/bin/pane-beacon"
+"${mux[@]}" bind-key -n C-q if-shell -F '#{==:#{window_name},Home}' \
+  'detach-client' \
+  "if-shell -F '#{==:#{window_name},Tokens}' 'select-window -t :Home' \"if-shell -F '#{||:#{==:#{window_name},AGY},#{==:#{window_name},Codex}}' 'run-shell \\\"$ctrlq_bin --ctrl-q $socket #{session_name} #{window_name} #{pane_id} #{pane_in_mode}\\\"' 'if-shell -F \\\"#{!=:#{pane_in_mode},1}\\\" \\\"send-keys C-q\\\"'\""
+# Layer-2 debounced live preview on Up/Down inside AGY/Codex wide split view only.
+# Preserves copy-mode cursor-up/down and passes Up/Down straight through on all other windows (0ms overhead).
+"${mux[@]}" bind-key -n Up if-shell -F '#{==:#{pane_in_mode},1}' \
+  'send-keys -X cursor-up' \
+  "if-shell -F '#{||:#{==:#{window_name},AGY},#{==:#{window_name},Codex}}' 'send-keys Up ; run-shell -b \"$ctrlq_bin --preview-sync $socket #{session_name} #{window_name} #{pane_id} #{pane_width}\"' 'send-keys Up'"
+"${mux[@]}" bind-key -n Down if-shell -F '#{==:#{pane_in_mode},1}' \
+  'send-keys -X cursor-down' \
+  "if-shell -F '#{||:#{==:#{window_name},AGY},#{==:#{window_name},Codex}}' 'send-keys Down ; run-shell -b \"$ctrlq_bin --preview-sync $socket #{session_name} #{window_name} #{pane_id} #{pane_width}\"' 'send-keys Down'"
+"${mux[@]}" bind-key -T prefix P run-shell "$ctrlq_bin --toggle-preview $socket"
+# Ctrl+n unified new-session shortcut in AGY/Codex (from Layer 2 list OR Layer 3 active conversation);
+# passes through to Home (triggers new session on highlighted Agent) and Code/Processes (preserves readline/editor Ctrl+n).
+"${mux[@]}" bind-key -n C-n if-shell -F '#{||:#{==:#{window_name},AGY},#{==:#{window_name},Codex}}' \
+  "run-shell \"$ctrlq_bin --ctrl-n $socket #{session_name} #{window_name} #{pane_id} #{pane_in_mode}\"" \
+  'if-shell -F "#{!=:#{pane_in_mode},1}" "send-keys C-n"'
+if [[ $restart_agents == 1 && $created == 0 ]]; then
+  for pair in AGY Codex; do
+    if has_window "$pair"; then
+      panes=$("${mux[@]}" list-panes -t "=$session:$pair" -F '#{pane_id}')
+      if [[ $panes =~ ^%[0-9]+$ ]]; then
+        if [[ $pair == AGY ]]; then
+          "${mux[@]}" respawn-pane -k -t "$panes" -c "$project" "${agy_cmd[@]}"
+        else
+          "${mux[@]}" respawn-pane -k -t "$panes" -c "$project" "${codex_cmd[@]}"
+        fi
+      fi
+    fi
+  done
+fi
+if [[ $created == 1 ]]; then
+  "${mux[@]}" select-window -t "=$session:Home"
+fi
+if [[ $mode == detached ]]; then printf 'session=%s\n' "$session"; exit 0; fi
+if [[ -n ${TMUX:-} ]]; then
+  printf '请从该工作台以外的 WSL 终端运行 pane-beacon，避免嵌套 tmux。\n' >&2
+  exit 2
+fi
 exec "${mux[@]}" attach-session -t "=$session"

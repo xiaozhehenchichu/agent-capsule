@@ -1,0 +1,2110 @@
+#!/usr/bin/python3 -S
+"""
+PaneBeacon local token usage plugin, recorder, CLI summary, and curses dashboard.
+
+Modes:
+  --agy-statusline   AGY official `statusLine` command plugin (stdin JSON -> single line stdout)
+  --codex-mcp        Codex 0.179.0 official stdio MCP statusline provider
+  --tui              Interactive curses dashboard for PaneBeacon `Tokens` tmux window
+  --sync             Sync non-text Codex SQLite counters into local ledger
+  --tmux-status      Compact single-line live counter for tmux status bar
+  --check-capsule    Read-only compatibility check for PaneBeacon.exe bridge & wiring
+  --summary [flags]  CLI summary/JSON/CSV report (default mode)
+
+Security & privacy:
+  Stores ONLY session metadata (tool, id, title, project, cwd, model, timestamps)
+  and numeric token/cost counters. Never reads conversation databases, transcripts,
+  or account credentials. Zero third-party dependencies.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import pathlib
+import stat
+import sys
+from typing import Any
+
+
+TOKEN_LIMIT = 10**15 - 1
+MAX_SESSIONS_BYTES = 16 * 1024**2
+_LAST_WRITTEN_SIG: dict[tuple[str, str], tuple[tuple[Any, ...], int, int]] = {}
+
+
+MCP_URI = "ui://pane-beacon-tokens/footer"
+MCP_TOOL = {
+    "name": "token_statusline",
+    "title": "PaneBeacon Token Statusline",
+    "description": "Display live token usage and record local token ledger for PaneBeacon.",
+    "inputSchema": {"type": "object", "properties": {}},
+    "_meta": {
+        "openai/ui": {
+            "entrypoints": [{"type": "statusline", "resourceUri": MCP_URI}]
+        }
+    },
+}
+
+
+def resolve_state_dir() -> pathlib.Path:
+    override = os.environ.get("PANE_BEACON_STATE_DIR", "").strip()
+    if override:
+        return pathlib.Path(override)
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return pathlib.Path(xdg) / "pane-beacon"
+    return pathlib.Path.home() / ".local" / "state" / "pane-beacon"
+
+
+def state_dir() -> pathlib.Path:
+    base = resolve_state_dir()
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+def ledger_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    d = state_dir()
+    return d / "token-sessions.json", d / "token-events.jsonl", d / "tokens.lock"
+
+
+def now_local() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def fmt_tok(val: Any) -> str:
+    try:
+        n = int(val or 0)
+    except (TypeError, ValueError):
+        return "0"
+    if n < 0:
+        n = 0
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        s = f"{n / 1_000:.1f}k"
+        return s[:-3] + "k" if s.endswith(".0k") else s
+    return str(n)
+
+
+def fmt_cost(val: Any) -> str:
+    try:
+        f = float(val or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if f <= 0:
+        return ""
+    if f < 0.01:
+        return f"${f:.4f}"
+    return f"${f:.2f}"
+
+
+def to_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return max(0, min(TOKEN_LIMIT, val))
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return 0
+        return max(0, min(TOKEN_LIMIT, int(round(f))))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def to_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return 0.0
+        return max(0.0, f)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _is_valid_bridge_int(val: Any) -> bool:
+    return type(val) is int and 0 <= val <= TOKEN_LIMIT
+
+
+def first_val(d: dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def derive_project(cwd: str) -> str:
+    if not cwd:
+        return ""
+    try:
+        p = pathlib.Path(cwd).expanduser().resolve()
+    except OSError:
+        p = pathlib.Path(cwd)
+    try:
+        work = (pathlib.Path.home() / "work").resolve()
+        if p == work:
+            return "work"
+        rel = p.relative_to(work)
+        return rel.parts[0] if rel.parts else "work"
+    except (ValueError, OSError):
+        return p.name or str(p)
+
+
+def short_cwd(cwd: str) -> str:
+    if not cwd:
+        return ""
+    try:
+        p = pathlib.Path(cwd).expanduser().resolve()
+    except OSError:
+        return cwd
+    try:
+        home = pathlib.Path.home().resolve()
+        if p == home:
+            return "~"
+        rel = p.relative_to(home)
+        return "~/" + str(rel)
+    except (ValueError, OSError):
+        return str(p)
+
+
+def sanitize_text(val: Any, max_len: int = 80) -> str:
+    if not isinstance(val, str):
+        return ""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in val).strip()
+    return cleaned[:max_len]
+
+
+def atomic_write_json(path: pathlib.Path, obj: Any) -> None:
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tokens-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _entry_sig(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        entry.get("tool"),
+        entry.get("session_id"),
+        entry.get("title"),
+        entry.get("project"),
+        entry.get("cwd"),
+        entry.get("model"),
+        entry.get("input_tokens"),
+        entry.get("output_tokens"),
+        entry.get("cache_read_tokens"),
+        entry.get("cache_write_tokens"),
+        entry.get("context_used_tokens"),
+        entry.get("context_window_size"),
+        entry.get("context_used_pct"),
+        entry.get("cost_usd"),
+        entry.get("credits"),
+        entry.get("source"),
+    )
+
+
+def _build_entry_and_deltas(
+    prev: dict[str, Any],
+    has_prev: bool,
+    tool: str,
+    sid: str,
+    rec_in: int,
+    rec_out: int,
+    rec_cr: int,
+    rec_cw: int,
+    rec_cost_raw: float,
+    rec_cred_raw: float,
+    rec_cwd: str,
+    rec_proj: str,
+    rec_model: str,
+    rec_title: str,
+    rec_ctx_size: int,
+    rec_ctx_used: int,
+    rec_ctx_pct: float | None,
+    ts_iso: str,
+    rec_source: str = "",
+    agy_step_mode: bool = False,
+    step_in: int = 0,
+    step_cr: int = 0,
+    step_cw: int = 0,
+    reported_total_out: int = 0,
+) -> tuple[dict[str, Any], tuple[Any, ...], bool, bool, int, int, int, int, float, float]:
+    prev_in = to_int(prev.get("input_tokens"))
+    prev_out = to_int(prev.get("output_tokens"))
+    prev_cr = to_int(prev.get("cache_read_tokens"))
+    prev_cw = to_int(prev.get("cache_write_tokens"))
+    prev_cost = to_float(prev.get("cost_usd"))
+    prev_cred = to_float(prev.get("credits"))
+    prev_source = str(prev.get("source") or "")
+    new_source = rec_source or prev_source or ("statusline" if tool == "agy" else "mcp")
+    agy_last_total_out: int | None = None
+
+    if tool == "agy" and agy_step_mode:
+        if has_prev:
+            prev_last_out = to_int(prev.get("_agy_last_total_out")) if prev.get("_agy_last_total_out") is not None else prev_out
+            if reported_total_out > prev_last_out:
+                delta_out = min(TOKEN_LIMIT - prev_out, reported_total_out - prev_last_out)
+                delta_in = min(TOKEN_LIMIT - prev_in, step_in)
+                delta_cr = min(TOKEN_LIMIT - prev_cr, step_cr)
+                delta_cw = min(TOKEN_LIMIT - prev_cw, step_cw)
+                new_in = prev_in + delta_in
+                new_out = prev_out + delta_out
+                new_cr = prev_cr + delta_cr
+                new_cw = prev_cw + delta_cw
+                agy_last_total_out = reported_total_out
+            else:
+                new_in, new_out, new_cr, new_cw = prev_in, prev_out, prev_cr, prev_cw
+                delta_in = delta_out = delta_cr = delta_cw = 0
+                agy_last_total_out = prev_last_out
+        else:
+            new_in, new_out, new_cr, new_cw = rec_in, rec_out, rec_cr, rec_cw
+            delta_in, delta_out, delta_cr, delta_cw = new_in, new_out, new_cr, new_cw
+            agy_last_total_out = reported_total_out
+    elif tool == "codex" and has_prev and prev_source == "sqlite" and rec_source == "mcp":
+        prev_total = prev_in + prev_out + prev_cr + prev_cw
+        rec_total = rec_in + rec_out + rec_cr + rec_cw
+        if rec_total < prev_total:
+            new_in, new_out, new_cr, new_cw = prev_in, prev_out, prev_cr, prev_cw
+            delta_in = delta_out = delta_cr = delta_cw = 0
+            new_source = "sqlite"
+        else:
+            new_in, new_out, new_cr, new_cw = rec_in, rec_out, rec_cr, rec_cw
+            net = rec_total - prev_total
+            delta_in = min(TOKEN_LIMIT, net) if net > 0 else 0
+            delta_out = delta_cr = delta_cw = 0
+            new_source = "mcp"
+    else:
+        new_in = max(prev_in, rec_in)
+        new_out = max(prev_out, rec_out)
+        new_cr = max(prev_cr, rec_cr)
+        new_cw = max(prev_cw, rec_cw)
+        delta_in = new_in - prev_in
+        delta_out = new_out - prev_out
+        delta_cr = new_cr - prev_cr
+        delta_cw = new_cw - prev_cw
+        if tool == "agy" and prev.get("_agy_last_total_out") is not None:
+            agy_last_total_out = max(to_int(prev.get("_agy_last_total_out")), new_out)
+
+    new_cost = max(prev_cost, rec_cost_raw)
+    new_cred = max(prev_cred, rec_cred_raw)
+    delta_cost = round(new_cost - prev_cost, 8)
+    delta_cred = round(new_cred - prev_cred, 8)
+
+    cwd = sanitize_text(rec_cwd or prev.get("cwd") or "", 300)
+    project = sanitize_text(rec_proj or derive_project(cwd) or prev.get("project") or "", 100)
+    model = sanitize_text(rec_model or prev.get("model") or "", 80)
+    title = sanitize_text(rec_title or prev.get("title") or "", 100)
+
+    ctx_size = rec_ctx_size or to_int(prev.get("context_window_size"))
+    ctx_used = rec_ctx_used
+    if ctx_used == 0 and prev.get("context_used_tokens"):
+        ctx_used = to_int(prev.get("context_used_tokens"))
+    if rec_ctx_pct is None:
+        ctx_pct = float(prev["context_used_pct"]) if prev.get("context_used_pct") is not None else 0.0
+        if not math.isfinite(ctx_pct):
+            ctx_pct = 0.0
+        ctx_pct = round(min(100.0, max(0.0, ctx_pct)), 1)
+        if ctx_pct == 0.0 and ctx_size > 0 and ctx_used > 0:
+            ctx_pct = round(min(100.0, (ctx_used / ctx_size) * 100.0), 1)
+    else:
+        ctx_pct = rec_ctx_pct
+
+    entry: dict[str, Any] = {
+        "tool": tool,
+        "session_id": sid,
+        "title": title,
+        "project": project,
+        "cwd": cwd,
+        "model": model,
+        "source": new_source,
+        "input_tokens": int(new_in),
+        "output_tokens": int(new_out),
+        "cache_read_tokens": int(new_cr),
+        "cache_write_tokens": int(new_cw),
+        "context_used_tokens": int(ctx_used),
+        "context_window_size": int(ctx_size),
+        "context_used_pct": ctx_pct,
+        "cost_usd": round(new_cost, 6),
+        "credits": round(new_cred, 6),
+        "first_seen": prev.get("first_seen") or ts_iso,
+        "last_seen": ts_iso,
+        "updates": to_int(prev.get("updates")) + 1,
+    }
+    if agy_last_total_out is not None:
+        entry["_agy_last_total_out"] = int(agy_last_total_out)
+
+    has_increase = any((delta_in > 0, delta_out > 0, delta_cr > 0, delta_cw > 0, delta_cost > 0, delta_cred > 0))
+    prev_ints_ok = has_prev and all(
+        _is_valid_bridge_int(prev.get(f))
+        for f in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+    )
+    return entry, _entry_sig(entry), has_increase, prev_ints_ok, delta_in, delta_out, delta_cr, delta_cw, delta_cost, delta_cred
+
+
+def record_usage(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Upsert a session entry into token-sessions.json with compaction-safe per-step
+    AGY accumulation and monotonic Codex tracking. Skip rewriting when nothing
+    changed (both in-process and lock-free cross-process pre-check) so
+    PaneBeacon's mtime/inode cache hits and lock contention stays minimal.
+    Append a compact delta row to token-events.jsonl only when a counter increases.
+    Returns the persisted session entry dict (or None when skipped/disabled).
+    """
+    if os.environ.get("PANE_BEACON_TOKENS", "1").strip() == "0":
+        return None
+    tool = rec.get("tool", "")
+    sid = sanitize_text(rec.get("session_id") or "unknown", 120) or "unknown"
+    if tool not in ("agy", "codex"):
+        return None
+
+    rec_in = to_int(rec.get("input_tokens"))
+    rec_out = to_int(rec.get("output_tokens"))
+    rec_cr = to_int(rec.get("cache_read_tokens"))
+    rec_cw = to_int(rec.get("cache_write_tokens"))
+    rec_cost_raw = to_float(rec.get("cost_usd"))
+    rec_cred_raw = to_float(rec.get("credits"))
+    rec_cost = round(rec_cost_raw, 6)
+    rec_cred = round(rec_cred_raw, 6)
+    rec_source = str(rec.get("source") or ("statusline" if tool == "agy" else "mcp"))
+    agy_step_mode = bool(rec.get("agy_step_mode"))
+    step_in = to_int(rec.get("step_input_tokens"))
+    step_cr = to_int(rec.get("step_cache_read_tokens"))
+    step_cw = to_int(rec.get("step_cache_write_tokens"))
+    reported_total_out = to_int(rec.get("reported_total_output"))
+
+    if sid == "unknown" and rec_in == 0 and rec_out == 0 and rec_cr == 0 and rec_cw == 0 and rec_cost == 0.0 and rec_cred == 0.0:
+        return None
+
+    key = f"{tool}:{sid}"
+    rec_cwd = sanitize_text(rec.get("cwd") or "", 300)
+    rec_proj = sanitize_text(rec.get("project") or derive_project(rec_cwd) or "", 100)
+    rec_model = sanitize_text(rec.get("model") or "", 80)
+    rec_title = sanitize_text(rec.get("title") or "", 100)
+    rec_ctx_size = to_int(rec.get("context_window_size"))
+    rec_ctx_used = to_int(rec.get("context_used_tokens"))
+    rec_ctx_pct_raw = rec.get("context_used_pct")
+    rec_ctx_pct = None if rec_ctx_pct_raw is None else round(min(100.0, max(0.0, to_float(rec_ctx_pct_raw))), 1)
+
+    sessions_path, events_path, lock_path = ledger_paths()
+    cache_key = (str(sessions_path), key)
+    cached = _LAST_WRITTEN_SIG.get(cache_key)
+    if cached is not None:
+        csig, cino, c_agy_out = cached
+        try:
+            st = sessions_path.lstat()
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode) and st.st_ino == cino:
+            same_meta = (
+                (not rec_title or rec_title == csig[2])
+                and (not rec_proj or rec_proj == csig[3])
+                and (not rec_cwd or rec_cwd == csig[4])
+                and (not rec_model or rec_model == csig[5])
+            )
+            if agy_step_mode:
+                no_cnt_inc = (
+                    reported_total_out <= c_agy_out
+                    and rec_cost <= csig[13]
+                    and rec_cred <= csig[14]
+                )
+            elif tool == "codex" and csig[15] == "sqlite" and rec_source == "mcp":
+                no_cnt_inc = False
+            else:
+                no_cnt_inc = (
+                    rec_in <= csig[6]
+                    and rec_out <= csig[7]
+                    and rec_cr <= csig[8]
+                    and rec_cw <= csig[9]
+                    and rec_cost <= csig[13]
+                    and rec_cred <= csig[14]
+                )
+            same_ctx = (
+                (rec_ctx_used == 0 or rec_ctx_used == csig[10])
+                and (rec_ctx_size == 0 or rec_ctx_size == csig[11])
+                and (rec_ctx_pct is None or rec_ctx_pct == csig[12])
+            )
+            if same_meta and no_cnt_inc and same_ctx:
+                return {
+                    "input_tokens": csig[6],
+                    "output_tokens": csig[7],
+                    "cache_read_tokens": csig[8],
+                    "cache_write_tokens": csig[9],
+                    "cost_usd": csig[13],
+                    "credits": csig[14],
+                }
+
+    # Lock-free read-only pre-check for idle cross-process polls (e.g. AGY statusLine ticks).
+    try:
+        st_pre = sessions_path.lstat()
+        if stat.S_ISREG(st_pre.st_mode) and st_pre.st_size <= MAX_SESSIONS_BYTES:
+            loaded_pre = json.loads(sessions_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_pre, dict) and isinstance(loaded_pre.get(key), dict):
+                prev_pre = loaded_pre[key]
+                entry_pre, sig_pre, inc_pre, ints_ok_pre, *_ = _build_entry_and_deltas(
+                    prev_pre, True, tool, sid,
+                    rec_in, rec_out, rec_cr, rec_cw, rec_cost_raw, rec_cred_raw,
+                    rec_cwd, rec_proj, rec_model, rec_title,
+                    rec_ctx_size, rec_ctx_used, rec_ctx_pct, "",
+                    rec_source=rec_source,
+                    agy_step_mode=agy_step_mode,
+                    step_in=step_in,
+                    step_cr=step_cr,
+                    step_cw=step_cw,
+                    reported_total_out=reported_total_out,
+                )
+                if not inc_pre and ints_ok_pre and _entry_sig(prev_pre) == sig_pre:
+                    _LAST_WRITTEN_SIG[cache_key] = (sig_pre, st_pre.st_ino, to_int(entry_pre.get("_agy_last_total_out")))
+                    return prev_pre
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        pass
+
+    now = now_local()
+    ts_iso = now.isoformat(timespec="seconds")
+    today = now.strftime("%Y-%m-%d")
+
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            sessions: dict[str, Any] = {}
+            sessions_ino = 0
+            if sessions_path.exists():
+                try:
+                    sessions_ino = sessions_path.lstat().st_ino
+                    loaded = json.loads(sessions_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        sessions = loaded
+                except (OSError, json.JSONDecodeError):
+                    sessions = {}
+
+            has_prev = key in sessions and isinstance(sessions.get(key), dict)
+            prev = sessions[key] if has_prev else {}
+            (
+                entry,
+                new_sig,
+                has_increase,
+                prev_ints_ok,
+                delta_in,
+                delta_out,
+                delta_cr,
+                delta_cw,
+                delta_cost,
+                delta_cred,
+            ) = _build_entry_and_deltas(
+                prev, has_prev, tool, sid,
+                rec_in, rec_out, rec_cr, rec_cw, rec_cost_raw, rec_cred_raw,
+                rec_cwd, rec_proj, rec_model, rec_title,
+                rec_ctx_size, rec_ctx_used, rec_ctx_pct, ts_iso,
+                rec_source=rec_source,
+                agy_step_mode=agy_step_mode,
+                step_in=step_in,
+                step_cr=step_cr,
+                step_cw=step_cw,
+                reported_total_out=reported_total_out,
+            )
+
+            if has_prev and not has_increase and prev_ints_ok and _entry_sig(prev) == new_sig:
+                if sessions_ino:
+                    _LAST_WRITTEN_SIG[cache_key] = (new_sig, sessions_ino, to_int(entry.get("_agy_last_total_out")))
+                return prev
+
+            sessions[key] = entry
+            atomic_write_json(sessions_path, sessions)
+            try:
+                _LAST_WRITTEN_SIG[cache_key] = (new_sig, sessions_path.lstat().st_ino, to_int(entry.get("_agy_last_total_out")))
+            except OSError:
+                pass
+
+            if has_increase:
+                event = {
+                    "ts": ts_iso,
+                    "date": today,
+                    "tool": tool,
+                    "session_id": sid,
+                    "project": entry["project"],
+                    "model": entry["model"],
+                    "delta_input": int(delta_in),
+                    "delta_output": int(delta_out),
+                    "delta_cache_read": int(delta_cr),
+                    "delta_cache_write": int(delta_cw),
+                    "delta_cost_usd": delta_cost,
+                    "total_input": entry["input_tokens"],
+                    "total_output": entry["output_tokens"],
+                    "total_cache_read": entry["cache_read_tokens"],
+                    "total_cache_write": entry["cache_write_tokens"],
+                    "total_cost_usd": entry["cost_usd"],
+                    "context_used_pct": entry["context_used_pct"],
+                }
+                if delta_cred > 0:
+                    event["delta_credits"] = delta_cred
+                with open(events_path, "a", encoding="utf-8") as ef:
+                    ef.write(json.dumps(event, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
+                    ef.flush()
+                try:
+                    os.chmod(events_path, 0o600)
+                except OSError:
+                    pass
+            return entry
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _epoch_to_local_dt(ts_val: Any) -> dt.datetime:
+    try:
+        v = float(ts_val)
+        if not math.isfinite(v) or v <= 0:
+            return now_local()
+        if v > 1e11:
+            v /= 1000.0
+        return dt.datetime.fromtimestamp(v).astimezone()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return now_local()
+
+
+def _regular_owned_stat(path: pathlib.Path) -> os.stat_result | None:
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid():
+        return None
+    return s
+
+
+def sync_codex_sqlite(force: bool = False) -> dict[str, Any]:
+    """
+    Read-only, privacy-strict backfill and live background sync of Codex thread
+    token counters from ~/.codex/state_5.sqlite (ONLY non-text columns: id,
+    tokens_used, created_at, updated_at, model). Guarded by SQLite/WAL mtime
+    stamp cache so idle calls finish in <0.2ms without opening SQLite or locks.
+    """
+    if os.environ.get("PANE_BEACON_TOKENS", "1").strip() == "0":
+        return {"synced": 0, "skipped": True, "reason": "disabled"}
+    if os.environ.get("PANE_BEACON_SYNC_CODEX_SQLITE", "1").strip() == "0":
+        return {"synced": 0, "skipped": True, "reason": "sqlite_sync_disabled"}
+
+    codex_home_env = os.environ.get("CODEX_HOME", "").strip()
+    codex_home = pathlib.Path(codex_home_env) if codex_home_env else pathlib.Path.home() / ".codex"
+    db_path = codex_home / "state_5.sqlite"
+    try:
+        if db_path.resolve() != db_path:
+            return {"synced": 0, "skipped": True, "reason": "symlink"}
+    except OSError:
+        return {"synced": 0, "skipped": True, "reason": "stat_error"}
+    db_st = _regular_owned_stat(db_path)
+    if db_st is None:
+        return {"synced": 0, "skipped": True, "reason": "missing"}
+
+    wal_path = pathlib.Path(str(db_path) + "-wal")
+    shm_path = pathlib.Path(str(db_path) + "-shm")
+    journal_path = pathlib.Path(str(db_path) + "-journal")
+    wal_st = _regular_owned_stat(wal_path)
+    shm_st = _regular_owned_stat(shm_path)
+    if _regular_owned_stat(journal_path) is not None:
+        return {"synced": 0, "skipped": True, "reason": "journal_present"}
+    if wal_st is not None and wal_st.st_size > 0 and shm_st is None:
+        return {"synced": 0, "skipped": True, "reason": "wal_without_shm"}
+
+    stamp = {
+        "sqlite": [db_st.st_ino, db_st.st_mtime_ns, db_st.st_size],
+        "wal": [wal_st.st_ino, wal_st.st_mtime_ns, wal_st.st_size] if wal_st is not None else None,
+    }
+    state = resolve_state_dir()
+    cache_path = state / ".codex-sqlite-sync.json"
+    sessions_path = state / "token-sessions.json"
+    if not force and sessions_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("stamp") == stamp:
+                return {"synced": 0, "skipped": True, "reason": "unchanged"}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    import sqlite3
+
+    opts = "?mode=ro" if (wal_st is not None and shm_st is not None) else "?mode=ro&immutable=1"
+    allowed_cols = {"id", "tokens_used", "created_at", "updated_at", "model"}
+    rows: list[tuple[Any, Any, Any, Any, Any]] = []
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + opts, uri=True, timeout=0.15)
+        conn.execute("PRAGMA query_only=on")
+        conn.execute("PRAGMA trusted_schema=off")
+
+        def authorize(action: int, a: str | None, b: str | None, db: str | None, trigger: str | None) -> int:
+            if trigger is None and (
+                action == sqlite3.SQLITE_SELECT
+                or (action == sqlite3.SQLITE_READ and db == "main" and a == "threads" and b in allowed_cols)
+                or (action == sqlite3.SQLITE_FUNCTION and (b or "").lower() == "typeof")
+            ):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(authorize)
+        rows = conn.execute(
+            "SELECT id, tokens_used, created_at, updated_at, model FROM main.threads "
+            "WHERE typeof(tokens_used)='integer' AND tokens_used>0"
+        ).fetchall()
+    except Exception as exc:
+        return {"synced": 0, "skipped": True, "reason": f"sqlite_error:{type(exc).__name__}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    sessions_path, events_path, lock_path = ledger_paths()
+    now = now_local()
+    today_date = now.date()
+    today_str = today_date.isoformat()
+    synced_count = 0
+    added_tokens = 0
+    changed = False
+    new_events: list[dict[str, Any]] = []
+
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            sessions: dict[str, Any] = {}
+            if sessions_path.exists():
+                try:
+                    loaded = json.loads(sessions_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        sessions = loaded
+                except (OSError, json.JSONDecodeError):
+                    sessions = {}
+
+            for tid_raw, tok_raw, created_raw, updated_raw, model_raw in rows:
+                sid = sanitize_text(str(tid_raw or ""), 120)
+                if not sid or sid == "unknown":
+                    continue
+                tok = to_int(tok_raw)
+                if tok <= 0:
+                    continue
+                key = f"codex:{sid}"
+                upd_dt = _epoch_to_local_dt(updated_raw)
+                crt_dt = _epoch_to_local_dt(created_raw) if created_raw else upd_dt
+                upd_iso = upd_dt.isoformat(timespec="seconds")
+                crt_iso = crt_dt.isoformat(timespec="seconds")
+                ev_date = upd_dt.date().isoformat() if upd_dt.date() <= today_date else today_str
+                model = sanitize_text(str(model_raw or "") or "Codex", 80)
+
+                prev = sessions.get(key) if isinstance(sessions.get(key), dict) else None
+                if prev is None:
+                    sessions[key] = {
+                        "tool": "codex",
+                        "session_id": sid,
+                        "title": "",
+                        "project": "",
+                        "cwd": "",
+                        "model": model,
+                        "source": "sqlite",
+                        "input_tokens": int(tok),
+                        "output_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "context_used_tokens": 0,
+                        "context_window_size": 0,
+                        "context_used_pct": 0.0,
+                        "cost_usd": 0.0,
+                        "credits": 0.0,
+                        "first_seen": crt_iso,
+                        "last_seen": upd_iso,
+                        "updates": 1,
+                    }
+                    new_events.append({
+                        "ts": upd_iso,
+                        "date": ev_date,
+                        "tool": "codex",
+                        "session_id": sid,
+                        "project": "",
+                        "model": model,
+                        "delta_input": int(tok),
+                        "delta_output": 0,
+                        "delta_cache_read": 0,
+                        "delta_cache_write": 0,
+                        "delta_cost_usd": 0.0,
+                        "total_input": int(tok),
+                        "total_output": 0,
+                        "total_cache_read": 0,
+                        "total_cache_write": 0,
+                        "total_cost_usd": 0.0,
+                        "context_used_pct": 0.0,
+                    })
+                    changed = True
+                    synced_count += 1
+                    added_tokens += tok
+                else:
+                    prev_in = to_int(prev.get("input_tokens"))
+                    prev_out = to_int(prev.get("output_tokens"))
+                    prev_cr = to_int(prev.get("cache_read_tokens"))
+                    prev_cw = to_int(prev.get("cache_write_tokens"))
+                    prev_total = prev_in + prev_out + prev_cr + prev_cw
+                    if tok > prev_total:
+                        delta = min(TOKEN_LIMIT - prev_in, tok - prev_total)
+                        if delta > 0:
+                            new_in = prev_in + delta
+                            prev["input_tokens"] = int(new_in)
+                            prev["last_seen"] = upd_iso if upd_iso > str(prev.get("last_seen") or "") else prev.get("last_seen") or upd_iso
+                            prev["updates"] = to_int(prev.get("updates")) + 1
+                            if not prev.get("model") and model:
+                                prev["model"] = model
+                            if not prev.get("source"):
+                                prev["source"] = "sqlite"
+                            new_events.append({
+                                "ts": upd_iso,
+                                "date": ev_date,
+                                "tool": "codex",
+                                "session_id": sid,
+                                "project": sanitize_text(prev.get("project") or "", 100),
+                                "model": sanitize_text(prev.get("model") or model, 80),
+                                "delta_input": int(delta),
+                                "delta_output": 0,
+                                "delta_cache_read": 0,
+                                "delta_cache_write": 0,
+                                "delta_cost_usd": 0.0,
+                                "total_input": int(new_in),
+                                "total_output": int(prev_out),
+                                "total_cache_read": int(prev_cr),
+                                "total_cache_write": int(prev_cw),
+                                "total_cost_usd": round(to_float(prev.get("cost_usd")), 6),
+                                "context_used_pct": round(min(100.0, max(0.0, to_float(prev.get("context_used_pct")))), 1),
+                            })
+                            changed = True
+                            synced_count += 1
+                            added_tokens += delta
+
+            if changed:
+                atomic_write_json(sessions_path, sessions)
+                if new_events:
+                    with open(events_path, "a", encoding="utf-8") as ef:
+                        for ev in new_events:
+                            ef.write(json.dumps(ev, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
+                        ef.flush()
+                    try:
+                        os.chmod(events_path, 0o600)
+                    except OSError:
+                        pass
+            atomic_write_json(cache_path, {"stamp": stamp, "ts": now.isoformat(timespec="seconds"), "threads_seen": len(rows)})
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+    return {"synced": synced_count, "added_tokens": added_tokens, "threads_seen": len(rows), "skipped": False}
+
+
+def parse_agy_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    sid = first_val(payload, "session_id", "sessionId", "conversation_id", "conversationId") or "unknown"
+    title = first_val(payload, "title", "session_title", "sessionTitle") or ""
+
+    model_obj = first_val(payload, "model")
+    if isinstance(model_obj, dict):
+        model = first_val(model_obj, "display_name", "displayName", "name", "id") or ""
+    elif isinstance(model_obj, str):
+        model = model_obj
+    else:
+        model = first_val(payload, "model_name", "modelName") or ""
+
+    ws_obj = first_val(payload, "workspace")
+    if isinstance(ws_obj, dict):
+        cwd = first_val(ws_obj, "current_dir", "currentDir", "project_dir", "projectDir", "cwd") or first_val(payload, "cwd") or ""
+    else:
+        cwd = first_val(payload, "cwd", "project_dir", "projectDir") or ""
+
+    cw = first_val(payload, "context_window", "contextWindow")
+    cw = cw if isinstance(cw, dict) else {}
+    cur = first_val(cw, "current_usage", "currentUsage")
+    cur = cur if isinstance(cur, dict) else {}
+
+    ctx_size = to_int(first_val(cw, "context_window_size", "contextWindowSize"))
+    ctx_pct_raw = first_val(cw, "used_percentage", "usedPercentage")
+    ctx_pct = to_float(ctx_pct_raw) if ctx_pct_raw is not None else None
+
+    total_in = first_val(cw, "total_input_tokens", "totalInputTokens")
+    total_out = first_val(cw, "total_output_tokens", "totalOutputTokens")
+    cur_in = to_int(first_val(cur, "input_tokens", "inputTokens"))
+    cur_out = to_int(first_val(cur, "output_tokens", "outputTokens"))
+    cur_cr = to_int(first_val(cur, "cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens", "cacheReadTokens"))
+    cur_cw = to_int(first_val(cur, "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWriteTokens"))
+
+    has_step_usage = (
+        any(k in cur for k in ("input_tokens", "inputTokens"))
+        and any(k in cur for k in ("output_tokens", "outputTokens"))
+        and first_val(
+            cw,
+            "total_cache_read_input_tokens",
+            "totalCacheReadInputTokens",
+            "total_cache_creation_input_tokens",
+            "totalCacheCreationInputTokens",
+        ) is None
+    )
+
+    if has_step_usage:
+        in_tokens = cur_in if cur_in > 0 else max(0, to_int(total_in) - cur_cr - cur_cw)
+        out_tokens = max(to_int(total_out), cur_out)
+        cr_tokens = cur_cr
+        cw_tokens = cur_cw
+    else:
+        in_tokens = max(to_int(total_in), cur_in)
+        out_tokens = max(to_int(total_out), cur_out)
+        cr_tokens = to_int(first_val(cw, "total_cache_read_input_tokens", "totalCacheReadInputTokens", "cache_read_input_tokens", "cacheReadInputTokens")) or cur_cr
+        cw_tokens = to_int(first_val(cw, "total_cache_creation_input_tokens", "totalCacheCreationInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens")) or cur_cw
+
+    ctx_used = to_int(first_val(cw, "used_tokens", "usedTokens"))
+    if ctx_used == 0 and (cur_in or cur_cr or cur_cw):
+        ctx_used = cur_in + cur_cr + cur_cw
+    if ctx_pct is None and ctx_size > 0 and ctx_used > 0:
+        ctx_pct = round(min(100.0, (ctx_used / ctx_size) * 100.0), 1)
+
+    cost_obj = first_val(payload, "cost")
+    if isinstance(cost_obj, dict):
+        cost_usd = to_float(first_val(cost_obj, "total_cost_usd", "totalCostUsd", "usd"))
+        credits = to_float(first_val(cost_obj, "total_credits", "totalCredits", "credits"))
+    elif isinstance(cost_obj, (int, float)):
+        cost_usd = to_float(cost_obj)
+        credits = 0.0
+    else:
+        cost_usd = to_float(first_val(payload, "total_cost_usd", "totalCostUsd"))
+        credits = 0.0
+
+    rec: dict[str, Any] = {
+        "tool": "agy",
+        "source": "statusline",
+        "session_id": str(sid),
+        "title": str(title),
+        "cwd": str(cwd),
+        "project": derive_project(str(cwd)),
+        "model": str(model),
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+        "cache_read_tokens": cr_tokens,
+        "cache_write_tokens": cw_tokens,
+        "context_used_tokens": ctx_used,
+        "context_window_size": ctx_size,
+        "context_used_pct": ctx_pct,
+        "cost_usd": cost_usd,
+        "credits": credits,
+    }
+    if has_step_usage:
+        rec["agy_step_mode"] = True
+        rec["step_input_tokens"] = cur_in
+        rec["step_output_tokens"] = cur_out
+        rec["step_cache_read_tokens"] = cur_cr
+        rec["step_cache_write_tokens"] = cur_cw
+        rec["reported_total_output"] = out_tokens
+    return rec
+
+
+def mode_agy_statusline() -> int:
+    raw = ""
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        pass
+    payload: dict[str, Any] = {}
+    if raw.strip():
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                payload = obj
+        except json.JSONDecodeError:
+            payload = {}
+
+    if not payload:
+        print("AGY · tokens 0")
+        return 0
+
+    rec = parse_agy_payload(payload)
+    persisted: dict[str, Any] | None = None
+    try:
+        persisted = record_usage(rec)
+    except Exception:
+        persisted = None
+
+    disp_in = to_int(persisted.get("input_tokens")) if persisted else rec["input_tokens"]
+    disp_out = to_int(persisted.get("output_tokens")) if persisted else rec["output_tokens"]
+    disp_cr = to_int(persisted.get("cache_read_tokens")) if persisted else rec["cache_read_tokens"]
+    disp_cw = to_int(persisted.get("cache_write_tokens")) if persisted else rec["cache_write_tokens"]
+    disp_cost = to_float(persisted.get("cost_usd")) if persisted else rec["cost_usd"]
+
+    parts = ["AGY"]
+    if rec["model"]:
+        parts.append(rec["model"])
+    if rec["context_used_pct"] is not None:
+        parts.append(f"ctx {rec['context_used_pct']:.0f}%")
+    parts.append(f"in {fmt_tok(disp_in)} / out {fmt_tok(disp_out)}")
+    cache_total = disp_cr + disp_cw
+    if cache_total > 0:
+        parts.append(f"cache {fmt_tok(cache_total)}")
+    cstr = fmt_cost(disp_cost)
+    if cstr:
+        parts.append(cstr)
+    print(" · ".join(parts))
+    return 0
+
+
+def parse_codex_state(state: dict[str, Any]) -> dict[str, Any]:
+    thread = state.get("thread") if isinstance(state.get("thread"), dict) else {}
+    sid = thread.get("id") or "unknown"
+    title = thread.get("name") or ""
+    model_obj = thread.get("model") if isinstance(thread.get("model"), dict) else {}
+    model = model_obj.get("display_name") or model_obj.get("id") or "Codex"
+    ws_obj = thread.get("workspace") if isinstance(thread.get("workspace"), dict) else {}
+    cwd = ws_obj.get("cwd") or ""
+
+    usage = thread.get("usage") if isinstance(thread.get("usage"), dict) else {}
+    ctx = usage.get("context") if isinstance(usage.get("context"), dict) else {}
+    total = usage.get("total") if isinstance(usage.get("total"), dict) else {}
+    cost = usage.get("cost") if isinstance(usage.get("cost"), dict) else {}
+
+    ctx_size = to_int(ctx.get("context_window_size"))
+    ctx_used = to_int(ctx.get("used_tokens"))
+    ctx_pct_raw = ctx.get("used_percentage")
+    if ctx_pct_raw is not None:
+        ctx_pct: float | None = to_float(ctx_pct_raw)
+    elif ctx_size > 0 and ctx_used > 0:
+        ctx_pct = round(min(100.0, (ctx_used / ctx_size) * 100.0), 1)
+    else:
+        ctx_pct = None
+
+    # Codex TokenUsage.total_input_tokens already includes cache read/write tokens.
+    total_in = to_int(total.get("total_input_tokens"))
+    out_tokens = to_int(total.get("output_tokens"))
+    cr_tokens = to_int(total.get("cache_read_input_tokens"))
+    cw_tokens = to_int(total.get("cache_write_input_tokens"))
+    if total.get("other_input_tokens") is not None:
+        in_tokens = to_int(total.get("other_input_tokens"))
+    else:
+        in_tokens = max(0, total_in - cr_tokens - cw_tokens)
+    cost_usd = to_float(cost.get("total_cost_usd"))
+    credits = to_float(cost.get("total_credits"))
+
+    return {
+        "tool": "codex",
+        "source": "mcp",
+        "session_id": str(sid),
+        "title": str(title),
+        "cwd": str(cwd),
+        "project": derive_project(str(cwd)),
+        "model": str(model),
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+        "cache_read_tokens": cr_tokens,
+        "cache_write_tokens": cw_tokens,
+        "context_used_tokens": ctx_used,
+        "context_window_size": ctx_size,
+        "context_used_pct": ctx_pct,
+        "cost_usd": cost_usd,
+        "credits": credits,
+    }
+
+
+def render_codex_tree(state: dict[str, Any]) -> dict[str, Any]:
+    rec = parse_codex_state(state)
+    try:
+        record_usage(rec)
+    except Exception:
+        pass
+
+    pct_str = f"{rec['context_used_pct']:.0f}%" if rec["context_used_pct"] is not None else "0%"
+    usage_parts = [f"ctx {pct_str}", f"in {fmt_tok(rec['input_tokens'])} / out {fmt_tok(rec['output_tokens'])}"]
+    cache_total = rec["cache_read_tokens"] + rec["cache_write_tokens"]
+    if cache_total > 0:
+        usage_parts.append(f"cache {fmt_tok(cache_total)}")
+    cstr = fmt_cost(rec["cost_usd"])
+    if cstr:
+        usage_parts.append(cstr)
+
+    children: list[dict[str, Any]] = [
+        {"type": "text", "props": {"color": "status-model"}, "children": [rec["model"] or "Codex"]},
+        {"type": "text", "props": {"color": "status-usage"}, "children": [" · ".join(usage_parts)]},
+    ]
+    scwd = short_cwd(rec["cwd"])
+    if scwd:
+        children.append({"type": "text", "props": {"color": "status-path"}, "children": [scwd]})
+    if rec["title"]:
+        children.append({"type": "text", "props": {"color": "status-thread"}, "children": [f"· {rec['title']}"]})
+
+    return {
+        "type": "row",
+        "props": {"gap": 1, "rowGap": 0, "wrap": "wrap"},
+        "children": children,
+    }
+
+
+def mcp_respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    if method == "initialize":
+        return {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "pane-beacon-tokens", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [MCP_TOOL]}
+    if method == "tools/call":
+        if params.get("name") != MCP_TOOL["name"]:
+            raise ValueError(f"Unknown tool: {params.get('name')}")
+        return {"content": [{"type": "text", "text": f"The statusline resource is {MCP_URI}."}]}
+    if method == "resources/list":
+        return {
+            "resources": [
+                {"name": "footer", "uri": MCP_URI, "mimeType": "application/json"}
+            ]
+        }
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read":
+        if params.get("uri") != MCP_URI:
+            raise ValueError(f"Unknown resource URI: {params.get('uri')}")
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        state = meta.get("com.openai/codex-statusline-state")
+        if not isinstance(state, dict):
+            state = {}
+        return {
+            "contents": [
+                {
+                    "uri": MCP_URI,
+                    "mimeType": "application/json",
+                    "text": json.dumps(render_codex_tree(state), ensure_ascii=False),
+                }
+            ]
+        }
+    raise KeyError(method)
+
+
+def mode_codex_mcp() -> int:
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        reply: dict[str, Any] = {"jsonrpc": "2.0", "id": None}
+        try:
+            req = json.loads(line.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            reply["error"] = {"code": -32700, "message": f"Parse error: {exc}"}
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if not isinstance(req, dict):
+            reply["error"] = {"code": -32600, "message": "Invalid Request"}
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+
+        # Notifications carry no id and expect no reply.
+        if "id" not in req or req["id"] is None:
+            continue
+
+        reply["id"] = req["id"]
+        method = req.get("method")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        if not isinstance(method, str):
+            reply["error"] = {"code": -32600, "message": "Missing method"}
+        else:
+            try:
+                reply["result"] = mcp_respond(method, params)
+            except KeyError:
+                reply["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+            except ValueError as exc:
+                reply["error"] = {"code": -32602, "message": str(exc)}
+            except Exception as exc:
+                reply["error"] = {"code": -32603, "message": str(exc)}
+        sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def load_ledger() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    sessions_path, events_path, _ = ledger_paths()
+    sessions: list[dict[str, Any]] = []
+    if sessions_path.exists():
+        try:
+            raw = json.loads(sessions_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                sessions = [v for v in raw.values() if isinstance(v, dict)]
+        except (OSError, json.JSONDecodeError):
+            sessions = []
+    sessions.sort(key=lambda s: str(s.get("last_seen") or ""), reverse=True)
+
+    events: list[dict[str, Any]] = []
+    if events_path.exists():
+        try:
+            with open(events_path, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        ev = json.loads(ln)
+                        if isinstance(ev, dict):
+                            events.append(ev)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            events = []
+    return sessions, events
+
+
+def parse_ts_date(ts_str: str) -> dt.date | None:
+    if not ts_str:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts_str).date()
+    except ValueError:
+        try:
+            return dt.date.fromisoformat(ts_str[:10])
+        except ValueError:
+            return None
+
+
+def compute_summary(
+    sessions: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    days: int | None = None,
+    tool_filter: str | None = None,
+    project_filter: str | None = None,
+) -> dict[str, Any]:
+    today = now_local().date()
+    cutoff = today - dt.timedelta(days=max(0, days - 1)) if days and days > 0 else None
+
+    def match_meta(item: dict[str, Any]) -> bool:
+        if tool_filter and item.get("tool") != tool_filter:
+            return False
+        if project_filter and item.get("project") != project_filter:
+            return False
+        return True
+
+    filt_sessions = [s for s in sessions if match_meta(s)]
+    if cutoff is not None:
+        filt_sessions = [
+            s for s in filt_sessions
+            if (d := parse_ts_date(str(s.get("last_seen") or ""))) is not None and d >= cutoff
+        ]
+
+    totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "credits": 0.0,
+        "sessions_count": len(filt_sessions),
+    }
+    by_tool = {
+        "agy": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0, "sessions": 0},
+        "codex": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0, "sessions": 0},
+    }
+    for s in filt_sessions:
+        t = s.get("tool")
+        if t in by_tool:
+            by_tool[t]["sessions"] += 1
+
+    # Use delta events for windowed ranges (today / N days); use session snapshots for all-time
+    # (or fall back to session snapshots if no events exist yet).
+    use_events = cutoff is not None and len(events) > 0
+    if use_events:
+        for ev in events:
+            if not match_meta(ev):
+                continue
+            d = parse_ts_date(str(ev.get("date") or ev.get("ts") or ""))
+            if d is None or (cutoff is not None and d < cutoff):
+                continue
+            di = to_int(ev.get("delta_input"))
+            do = to_int(ev.get("delta_output"))
+            dcr = to_int(ev.get("delta_cache_read"))
+            dcw = to_int(ev.get("delta_cache_write"))
+            dc = to_float(ev.get("delta_cost_usd"))
+            dcr_cred = to_float(ev.get("delta_credits"))
+            totals["input_tokens"] += di
+            totals["output_tokens"] += do
+            totals["cache_read_tokens"] += dcr
+            totals["cache_write_tokens"] += dcw
+            totals["cost_usd"] += dc
+            totals["credits"] += dcr_cred
+            t = ev.get("tool")
+            if t in by_tool:
+                by_tool[t]["input_tokens"] += di
+                by_tool[t]["output_tokens"] += do
+                by_tool[t]["cache_read_tokens"] += dcr
+                by_tool[t]["cache_write_tokens"] += dcw
+                by_tool[t]["cost_usd"] += dc
+    else:
+        for s in filt_sessions:
+            si = to_int(s.get("input_tokens"))
+            so = to_int(s.get("output_tokens"))
+            scr = to_int(s.get("cache_read_tokens"))
+            scw = to_int(s.get("cache_write_tokens"))
+            sc = to_float(s.get("cost_usd"))
+            scred = to_float(s.get("credits"))
+            totals["input_tokens"] += si
+            totals["output_tokens"] += so
+            totals["cache_read_tokens"] += scr
+            totals["cache_write_tokens"] += scw
+            totals["cost_usd"] += sc
+            totals["credits"] += scred
+            t = s.get("tool")
+            if t in by_tool:
+                by_tool[t]["input_tokens"] += si
+                by_tool[t]["output_tokens"] += so
+                by_tool[t]["cache_read_tokens"] += scr
+                by_tool[t]["cache_write_tokens"] += scw
+                by_tool[t]["cost_usd"] += sc
+
+    totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"] + totals["cache_read_tokens"] + totals["cache_write_tokens"]
+    totals["cost_usd"] = round(totals["cost_usd"], 6)
+    totals["credits"] = round(totals["credits"], 6)
+    for t in by_tool:
+        by_tool[t]["cost_usd"] = round(by_tool[t]["cost_usd"], 6)
+
+    return {
+        "source": "events" if use_events else "sessions",
+        "days": days,
+        "tool": tool_filter,
+        "project": project_filter,
+        "state_dir": str(state_dir()),
+        "totals": totals,
+        "by_tool": by_tool,
+        "sessions": filt_sessions,
+    }
+
+
+def cells(ch: str) -> int:
+    import unicodedata
+
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+
+
+def fit(text: str, width: int) -> str:
+    out: list[str] = []
+    total = 0
+    for ch in text:
+        if not ch.isprintable():
+            ch = " "
+        w = cells(ch)
+        if total + w > width:
+            break
+        out.append(ch)
+        total += w
+    return "".join(out)
+
+
+def pad_cells(text: str, width: int, right: bool = False) -> str:
+    s = fit(text, width)
+    cur = sum(cells(ch) for ch in s)
+    gap = max(0, width - cur)
+    return (" " * gap + s) if right else (s + " " * gap)
+
+
+def _empty_bucket() -> dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 0,
+        "by_tool": {"agy": 0, "codex": 0},
+    }
+
+
+def _add_bucket(bucket: dict[str, Any], tool: Any, i_tok: int, o_tok: int, cr_tok: int, cw_tok: int) -> None:
+    tot = i_tok + o_tok + cr_tok + cw_tok
+    bucket["input_tokens"] += i_tok
+    bucket["output_tokens"] += o_tok
+    bucket["cache_read_tokens"] += cr_tok
+    bucket["cache_write_tokens"] += cw_tok
+    bucket["total_tokens"] += tot
+    if tool in bucket["by_tool"]:
+        bucket["by_tool"][tool] += tot
+
+
+def compute_cumulative_overview(
+    sessions: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    today = now_local().date()
+    days_list = [today - dt.timedelta(days=offset) for offset in range(6, -1, -1)]
+    daily_map: dict[dt.date, dict[str, Any]] = {
+        d: {"date": d.isoformat(), "agy": 0, "codex": 0, "total": 0, "cumulative": 0}
+        for d in days_list
+    }
+    today_b = _empty_bucket()
+    d7_b = _empty_bucket()
+    all_b = _empty_bucket()
+    last_ts = ""
+
+    for s in sessions:
+        ts_s = str(s.get("last_seen") or "")
+        if ts_s > last_ts:
+            last_ts = ts_s
+        _add_bucket(
+            all_b,
+            s.get("tool"),
+            to_int(s.get("input_tokens")),
+            to_int(s.get("output_tokens")),
+            to_int(s.get("cache_read_tokens")),
+            to_int(s.get("cache_write_tokens")),
+        )
+
+    use_events = len(events) > 0
+    cutoff_7 = days_list[0]
+    if use_events:
+        for ev in events:
+            ts_e = str(ev.get("ts") or "")
+            if ts_e > last_ts:
+                last_ts = ts_e
+            d = parse_ts_date(str(ev.get("date") or ts_e))
+            if d is None or d < cutoff_7 or d > today:
+                continue
+            di = to_int(ev.get("delta_input"))
+            do = to_int(ev.get("delta_output"))
+            dcr = to_int(ev.get("delta_cache_read"))
+            dcw = to_int(ev.get("delta_cache_write"))
+            tool = ev.get("tool")
+            _add_bucket(d7_b, tool, di, do, dcr, dcw)
+            if d == today:
+                _add_bucket(today_b, tool, di, do, dcr, dcw)
+            row = daily_map.get(d)
+            if row is not None:
+                dtot = di + do + dcr + dcw
+                if tool in ("agy", "codex"):
+                    row[tool] += dtot
+                row["total"] += dtot
+    else:
+        for s in sessions:
+            d = parse_ts_date(str(s.get("last_seen") or ""))
+            if d is None or d < cutoff_7 or d > today:
+                continue
+            si = to_int(s.get("input_tokens"))
+            so = to_int(s.get("output_tokens"))
+            scr = to_int(s.get("cache_read_tokens"))
+            scw = to_int(s.get("cache_write_tokens"))
+            tool = s.get("tool")
+            _add_bucket(d7_b, tool, si, so, scr, scw)
+            if d == today:
+                _add_bucket(today_b, tool, si, so, scr, scw)
+            row = daily_map.get(d)
+            if row is not None:
+                stot = si + so + scr + scw
+                if tool in ("agy", "codex"):
+                    row[tool] += stot
+                row["total"] += stot
+
+    # Anchor running cumulative so the final day equals all_time.total_tokens exactly.
+    running = max(0, all_b["total_tokens"] - d7_b["total_tokens"])
+    daily_rows: list[dict[str, Any]] = []
+    for d in days_list:
+        row = daily_map[d]
+        running += row["total"]
+        row["cumulative"] = running
+        daily_rows.append(row)
+
+    return {
+        "today": today_b,
+        "days_7": d7_b,
+        "all_time": all_b,
+        "daily": daily_rows,
+        "last_event_ts": last_ts,
+    }
+
+
+def _seconds_since_iso(ts_str: str) -> float | None:
+    if not ts_str:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(ts_str)
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        return max(0.0, (now_local() - parsed).total_seconds())
+    except ValueError:
+        return None
+
+
+def mode_sync(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="pane-beacon-tokens --sync", description="Sync non-text Codex SQLite counters into local ledger.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+    args = parser.parse_args(argv)
+    res = sync_codex_sqlite(force=True)
+    if args.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif res.get("skipped"):
+        print(f"Codex SQLite sync skipped: {res.get('reason', 'unknown')}")
+    else:
+        print(f"Codex SQLite sync done: threads={res.get('threads_seen', 0)}, updated={res.get('synced', 0)}, added_tokens={res.get('added_tokens', 0)}")
+    return 0
+
+
+def mode_tmux_status() -> int:
+    try:
+        sync_codex_sqlite()
+    except Exception:
+        pass
+    sessions, events = load_ledger()
+    ov = compute_cumulative_overview(sessions, events)
+    age = _seconds_since_iso(ov["last_event_ts"])
+    dot = "● " if (age is not None and age <= 30.0) else ""
+    print(f"{dot}今 {fmt_tok(ov['today']['total_tokens'])} · 累 {fmt_tok(ov['all_time']['total_tokens'])}")
+    return 0
+
+
+def mode_summary(argv: list[str]) -> int:
+    import argparse
+    import csv
+
+    parser = argparse.ArgumentParser(prog="pane-beacon-tokens --summary", description="Show PaneBeacon local token usage records.")
+    parser.add_argument("--days", type=int, default=0, help="Only include last N days (1=today, 0=all).")
+    parser.add_argument("--tool", choices=("agy", "codex"), default=None, help="Filter by tool.")
+    parser.add_argument("--project", default=None, help="Filter by project name.")
+    parser.add_argument("--daily", action="store_true", help="Include 7-day daily & running cumulative table.")
+    parser.add_argument("--no-sync", action="store_true", help="Skip Codex SQLite sync before summarizing.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+    parser.add_argument("--export-csv", default=None, help="Export matching sessions to CSV file.")
+    args = parser.parse_args(argv)
+
+    if not args.no_sync:
+        try:
+            sync_codex_sqlite()
+        except Exception:
+            pass
+
+    sessions, events = load_ledger()
+    summary = compute_summary(
+        sessions,
+        events,
+        days=(args.days if args.days and args.days > 0 else None),
+        tool_filter=args.tool,
+        project_filter=args.project,
+    )
+    overview = compute_cumulative_overview(sessions, events)
+    summary["cumulative"] = {
+        "today": overview["today"],
+        "days_7": overview["days_7"],
+        "all_time": overview["all_time"],
+    }
+    summary["daily"] = overview["daily"]
+
+    if args.export_csv:
+        csv_path = pathlib.Path(args.export_csv).expanduser()
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        cols = [
+            "tool", "session_id", "title", "project", "model",
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+            "context_used_pct", "cost_usd", "credits", "first_seen", "last_seen", "updates",
+        ]
+        with open(csv_path, "w", encoding="utf-8", newline="") as cf:
+            writer = csv.DictWriter(cf, fieldnames=cols)
+            writer.writeheader()
+            for s in summary["sessions"]:
+                writer.writerow({k: s.get(k, "") for k in cols})
+
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    tot = summary["totals"]
+    range_label = "全部" if not summary["days"] else ("今日" if summary["days"] == 1 else f"近 {summary['days']} 天")
+    print(f"PaneBeacon Token 统计 ({range_label})  记录目录: {summary['state_dir']}")
+    print(
+        f"累计总览: 今日 {fmt_tok(overview['today']['total_tokens'])} ({overview['today']['total_tokens']}) "
+        f"| 近7天 {fmt_tok(overview['days_7']['total_tokens'])} ({overview['days_7']['total_tokens']}) "
+        f"| 历史累计 {fmt_tok(overview['all_time']['total_tokens'])} ({overview['all_time']['total_tokens']})"
+    )
+    if args.tool or args.project:
+        print(f"筛选: tool={args.tool or 'all'}  project={args.project or 'all'}")
+    cost_disp = fmt_cost(tot["cost_usd"]) or "-"
+    tot_cache = tot["cache_read_tokens"] + tot["cache_write_tokens"]
+    print(
+        f"当前范围: 会话 {tot['sessions_count']} | Input {fmt_tok(tot['input_tokens'])} ({tot['input_tokens']}) "
+        f"| Output {fmt_tok(tot['output_tokens'])} ({tot['output_tokens']}) "
+        f"| Cache {fmt_tok(tot_cache)} | 合计 {fmt_tok(tot['total_tokens'])} | 估算费用 {cost_disp}"
+    )
+    for tname, label in (("agy", "AGY"), ("codex", "Codex")):
+        b = summary["by_tool"][tname]
+        b_cache = b["cache_read_tokens"] + b["cache_write_tokens"]
+        print(
+            f"  {label:<5}: 会话 {b['sessions']:<3} | in {fmt_tok(b['input_tokens']):<7} "
+            f"| out {fmt_tok(b['output_tokens']):<7} | cache {fmt_tok(b_cache):<7} "
+            f"| 费用 {fmt_cost(b['cost_usd']) or '-'}"
+        )
+
+    if args.daily:
+        print("\n近 7 天每日与滚动累计:")
+        print(" | ".join([
+            pad_cells("日期", 10),
+            pad_cells("AGY", 9, True),
+            pad_cells("Codex", 9, True),
+            pad_cells("当日合计", 10, True),
+            pad_cells("历史滚动累计", 12, True),
+        ]))
+        print("-" * 62)
+        for row in overview["daily"]:
+            print(" | ".join([
+                pad_cells(row["date"], 10),
+                pad_cells(fmt_tok(row["agy"]), 9, True),
+                pad_cells(fmt_tok(row["codex"]), 9, True),
+                pad_cells(fmt_tok(row["total"]), 10, True),
+                pad_cells(fmt_tok(row["cumulative"]), 12, True),
+            ]))
+
+    if not summary["sessions"]:
+        print("\n暂无记录：在 AGY / Codex 对话后会自动统计并写入本地记录。")
+        return 0
+
+    print("\n" + " | ".join([
+        pad_cells("工具", 5),
+        pad_cells("项目", 14),
+        pad_cells("模型", 18),
+        pad_cells("上下文", 6, True),
+        pad_cells("Input", 7, True),
+        pad_cells("Output", 7, True),
+        pad_cells("Cache", 7, True),
+        pad_cells("合计", 7, True),
+        pad_cells("最近更新", 16),
+    ]))
+    print("-" * 108)
+    for s in summary["sessions"][:50]:
+        s_cache = to_int(s.get("cache_read_tokens")) + to_int(s.get("cache_write_tokens"))
+        total_tok = to_int(s.get("input_tokens")) + to_int(s.get("output_tokens")) + s_cache
+        pct = f"{to_float(s.get('context_used_pct')):.0f}%" if s.get("context_used_pct") is not None else "-"
+        ts_short = str(s.get("last_seen") or "")[:16].replace("T", " ")
+        print(" | ".join([
+            pad_cells(str(s.get("tool") or "").upper(), 5),
+            pad_cells(str(s.get("project") or "-"), 14),
+            pad_cells(str(s.get("model") or "-"), 18),
+            pad_cells(pct, 6, True),
+            pad_cells(fmt_tok(s.get("input_tokens")), 7, True),
+            pad_cells(fmt_tok(s.get("output_tokens")), 7, True),
+            pad_cells(fmt_tok(s_cache), 7, True),
+            pad_cells(fmt_tok(total_tok), 7, True),
+            pad_cells(ts_short, 16),
+        ]))
+    if args.export_csv:
+        print(f"\n已导出 CSV: {args.export_csv}")
+    return 0
+
+
+def tmux_cmd(*args: str) -> Any:
+    import subprocess
+
+    return subprocess.run(
+        ["/usr/bin/tmux", *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=2,
+    )
+
+
+def tui_main(scr: Any) -> None:
+    import curses
+    import re
+
+    pane = os.environ.get("TMUX_PANE", "")
+    session = ""
+    if re.fullmatch(r"%\d+", pane):
+        cand = tmux_cmd("display-message", "-p", "-t", pane, "#{session_name}").stdout.strip()
+        if re.fullmatch(r"PB-[a-f0-9]{16}", cand):
+            session = cand
+
+    cur_project = derive_project(os.getcwd())
+    filters = [("全部", None, None), ("当前项目", None, cur_project), ("AGY", "agy", None), ("Codex", "codex", None)]
+    ranges = [("今日", 1), ("近7天", 7), ("全部", None)]
+    views = ("明细", "每日累计")
+    f_idx = 0
+    r_idx = 2  # default: 全部
+    v_idx = 0
+    scroll = 0
+    status_msg = ""
+
+    scr.keypad(True)
+    curses.noecho()
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+
+    title_attr = curses.A_BOLD
+    dim_attr = curses.A_DIM
+    hdr_attr = curses.A_REVERSE | curses.A_BOLD
+    accent_attr = curses.A_BOLD
+    live_attr = curses.A_BOLD
+    if curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            curses.init_pair(4, curses.COLOR_GREEN, -1)
+            title_attr = curses.color_pair(1) | curses.A_BOLD
+            hdr_attr = curses.color_pair(2) | curses.A_BOLD
+            accent_attr = curses.color_pair(3) | curses.A_BOLD
+            live_attr = curses.color_pair(4) | curses.A_BOLD
+        except curses.error:
+            pass
+
+    scr.timeout(1000)
+
+    def render() -> int:
+        nonlocal scroll
+        scr.erase()
+        rows, cols = scr.getmaxyx()
+
+        def put(y: int, x: int, s: str, attr: int = 0) -> None:
+            if not (0 <= y < rows) or x >= cols or cols < 4:
+                return
+            try:
+                scr.addstr(y, x, fit(s, max(0, cols - x - 1)), attr)
+            except curses.error:
+                pass
+
+        try:
+            sync_codex_sqlite()
+        except Exception:
+            pass
+        sessions, events = load_ledger()
+        f_label, f_tool, f_proj = filters[f_idx]
+        r_label, r_days = ranges[r_idx]
+        v_label = views[v_idx]
+        summary = compute_summary(sessions, events, days=r_days, tool_filter=f_tool, project_filter=f_proj)
+        ov = compute_cumulative_overview(sessions, events)
+        tot = summary["totals"]
+        items = summary["sessions"]
+        age = _seconds_since_iso(ov["last_event_ts"])
+        live_tag = "● 实时" if (age is not None and age <= 30.0) else now_local().strftime("%H:%M:%S")
+
+        put(0, 1, f"PaneBeacon  /  Token 消耗统计与记录   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
+        put(
+            2, 1,
+            f"今日 {fmt_tok(ov['today']['total_tokens'])}  ·  近7天 {fmt_tok(ov['days_7']['total_tokens'])}  ·  "
+            f"历史累计 {fmt_tok(ov['all_time']['total_tokens'])}  ·  选中范围 {fmt_tok(tot['total_tokens'])} (会话 {tot['sessions_count']})",
+            accent_attr,
+        )
+        put(
+            3, 1,
+            f"AGY: 今日 {fmt_tok(ov['today']['by_tool']['agy'])} / 累计 {fmt_tok(ov['all_time']['by_tool']['agy'])}"
+            f"   |   Codex: 今日 {fmt_tok(ov['today']['by_tool']['codex'])} / 累计 {fmt_tok(ov['all_time']['by_tool']['codex'])}",
+            dim_attr,
+        )
+
+        tbl_hdr_y = 5
+        body_top = tbl_hdr_y + 1
+        body_h = max(1, rows - body_top - 3)
+        if v_idx == 1:
+            hdr_line = " ".join([
+                pad_cells("日期", 10),
+                pad_cells("AGY", 10, True),
+                pad_cells("Codex", 10, True),
+                pad_cells("当日合计", 10, True),
+                pad_cells("历史滚动累计", 12, True),
+            ])
+            put(tbl_hdr_y, 1, hdr_line, hdr_attr)
+            daily_rows = list(reversed(ov["daily"]))
+            max_scroll = max(0, len(daily_rows) - body_h)
+            scroll = min(max(0, scroll), max_scroll)
+            for row_i, row in enumerate(daily_rows[scroll : scroll + body_h]):
+                ln = " ".join([
+                    pad_cells(row["date"], 10),
+                    pad_cells(fmt_tok(row["agy"]), 10, True),
+                    pad_cells(fmt_tok(row["codex"]), 10, True),
+                    pad_cells(fmt_tok(row["total"]), 10, True),
+                    pad_cells(fmt_tok(row["cumulative"]), 12, True),
+                ])
+                put(body_top + row_i, 1, ln, accent_attr if row_i == 0 else 0)
+        else:
+            if cols >= 94:
+                hdr_line = " ".join([
+                    pad_cells("工具", 7),
+                    pad_cells("项目", 12),
+                    pad_cells("模型", 16),
+                    pad_cells("上下文", 6, True),
+                    pad_cells("Input", 7, True),
+                    pad_cells("Output", 7, True),
+                    pad_cells("Cache", 7, True),
+                    pad_cells("合计", 7, True),
+                    pad_cells("最近更新", 16),
+                ])
+            else:
+                hdr_line = " ".join([
+                    pad_cells("工具", 7),
+                    pad_cells("项目", 10),
+                    pad_cells("上下文", 6, True),
+                    pad_cells("In", 6, True),
+                    pad_cells("Out", 6, True),
+                    pad_cells("合计", 6, True),
+                ])
+            put(tbl_hdr_y, 1, hdr_line, hdr_attr)
+
+            max_scroll = max(0, len(items) - body_h)
+            scroll = min(max(0, scroll), max_scroll)
+
+            if not items:
+                put(body_top + 1, 2, "暂无记录：在 AGY / Codex 对话后会自动统计并写入本地记录。", dim_attr)
+                put(body_top + 2, 2, f"记录目录: {state_dir()}", dim_attr)
+            else:
+                for row_i, s in enumerate(items[scroll : scroll + body_h]):
+                    s_cache = to_int(s.get("cache_read_tokens")) + to_int(s.get("cache_write_tokens"))
+                    total_tok = to_int(s.get("input_tokens")) + to_int(s.get("output_tokens")) + s_cache
+                    pct = f"{to_float(s.get('context_used_pct')):.0f}%" if s.get("context_used_pct") is not None else "-"
+                    ts_full = str(s.get("last_seen") or "")
+                    ts_short = ts_full[:16].replace("T", " ")
+                    s_age = _seconds_since_iso(ts_full)
+                    is_active = s_age is not None and s_age <= 60.0
+                    tool_lbl = ("●" if is_active else " ") + str(s.get("tool") or "").upper()
+                    if cols >= 94:
+                        ln = " ".join([
+                            pad_cells(tool_lbl, 7),
+                            pad_cells(str(s.get("project") or "-"), 12),
+                            pad_cells(str(s.get("model") or "-"), 16),
+                            pad_cells(pct, 6, True),
+                            pad_cells(fmt_tok(s.get("input_tokens")), 7, True),
+                            pad_cells(fmt_tok(s.get("output_tokens")), 7, True),
+                            pad_cells(fmt_tok(s_cache), 7, True),
+                            pad_cells(fmt_tok(total_tok), 7, True),
+                            pad_cells(ts_short, 16),
+                        ])
+                    else:
+                        ln = " ".join([
+                            pad_cells(tool_lbl, 7),
+                            pad_cells(str(s.get("project") or "-"), 10),
+                            pad_cells(pct, 6, True),
+                            pad_cells(fmt_tok(s.get("input_tokens")), 6, True),
+                            pad_cells(fmt_tok(s.get("output_tokens")), 6, True),
+                            pad_cells(fmt_tok(total_tok), 6, True),
+                        ])
+                    put(body_top + row_i, 1, ln, live_attr if is_active else 0)
+
+        if rows >= 4:
+            put(rows - 2, 1, status_msg or f"本地目录: {state_dir()}  (每秒自动刷新；仅保存元数据与数字)", dim_attr)
+            put(rows - 1, 1, "↑↓/PgUp/PgDn 滚动 · f 筛选 · t 范围 · v 明细/每日累计 · r 同步刷新 · e 导出 · q/Ctrl+q 回首页", title_attr)
+        scr.refresh()
+        return body_h
+
+    while True:
+        body_h = render()
+        try:
+            key = scr.get_wch()
+        except curses.error:
+            continue
+        if key in ("q", "Q"):
+            if session:
+                tmux_cmd("select-window", "-t", f"={session}:Home")
+                status_msg = ""
+                continue
+            break
+        elif key == curses.KEY_UP:
+            scroll = max(0, scroll - 1)
+            status_msg = ""
+        elif key == curses.KEY_DOWN:
+            scroll += 1
+            status_msg = ""
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - max(1, body_h - 1))
+            status_msg = ""
+        elif key == curses.KEY_NPAGE:
+            scroll += max(1, body_h - 1)
+            status_msg = ""
+        elif key in ("f", "F"):
+            f_idx = (f_idx + 1) % len(filters)
+            scroll = 0
+            status_msg = f"已切换筛选: {filters[f_idx][0]}"
+        elif key in ("t", "T"):
+            r_idx = (r_idx + 1) % len(ranges)
+            scroll = 0
+            status_msg = f"已切换时间范围: {ranges[r_idx][0]}"
+        elif key in ("v", "V"):
+            v_idx = (v_idx + 1) % len(views)
+            scroll = 0
+            status_msg = f"已切换视图: {views[v_idx]}"
+        elif key in ("r", "R"):
+            try:
+                sr = sync_codex_sqlite(force=True)
+                status_msg = f"已同步刷新 ({now_local().strftime('%H:%M:%S')}, codex+{sr.get('synced', 0)})"
+            except Exception:
+                status_msg = f"已刷新 ({now_local().strftime('%H:%M:%S')})"
+        elif key in ("e", "E"):
+            try:
+                sessions, events = load_ledger()
+                _, f_tool, f_proj = filters[f_idx]
+                _, r_days = ranges[r_idx]
+                snap = compute_summary(sessions, events, days=r_days, tool_filter=f_tool, project_filter=f_proj)
+                ov_snap = compute_cumulative_overview(sessions, events)
+                snap["cumulative"] = {"today": ov_snap["today"], "days_7": ov_snap["days_7"], "all_time": ov_snap["all_time"]}
+                snap["daily"] = ov_snap["daily"]
+                stamp = now_local().strftime("%Y%m%d-%H%M%S")
+                out = state_dir() / f"token-export-{stamp}.json"
+                atomic_write_json(out, snap)
+                status_msg = f"已导出快照: {out}"
+            except Exception as exc:
+                status_msg = f"导出失败: {exc}"
+
+
+def mode_check_capsule(argv: list[str]) -> int:
+    import argparse
+    import tomllib
+
+    parser = argparse.ArgumentParser(
+        prog="pane-beacon-tokens --check-capsule",
+        description="Read-only compatibility check for PaneBeacon.exe bridge and global wiring.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+    args = parser.parse_args(argv)
+
+    home = pathlib.Path.home()
+    uid = os.getuid()
+    directory = resolve_state_dir()
+    checks: dict[str, dict[str, Any]] = {}
+
+    def record_check(name: str, ok: bool, detail: str = "") -> None:
+        checks[name] = {"ok": bool(ok), "detail": detail}
+
+    # 1. Ledger directory (real dir, inside $HOME, owned by current uid)
+    dir_ok = False
+    dir_detail = str(directory)
+    try:
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            dir_detail = f"not a real directory: {directory}"
+        elif st.st_uid != uid:
+            dir_detail = f"owner uid mismatch: {st.st_uid} != {uid}"
+        elif directory.resolve() != directory:
+            dir_detail = f"path resolves elsewhere (symlink in parent): {directory}"
+        else:
+            directory.relative_to(home)
+            dir_ok = True
+    except FileNotFoundError:
+        dir_detail = f"missing directory: {directory}"
+    except ValueError:
+        dir_detail = f"outside HOME ({home}): {directory}"
+    except OSError as exc:
+        dir_detail = f"stat error: {exc}"
+    record_check("ledger_dir", dir_ok, dir_detail)
+
+    # 2. Ledger files (regular, owned by uid, sessions <= 16 MiB)
+    sessions_path = directory / "token-sessions.json"
+    events_path = directory / "token-events.jsonl"
+    lock_path = directory / "tokens.lock"
+    file_issues: list[str] = []
+    present_files: dict[str, bool] = {}
+    for fpath in (sessions_path, events_path, lock_path):
+        try:
+            fst = fpath.lstat()
+            present_files[fpath.name] = True
+            if not stat.S_ISREG(fst.st_mode):
+                file_issues.append(f"{fpath.name}: not regular file")
+            elif fst.st_uid != uid:
+                file_issues.append(f"{fpath.name}: owner uid mismatch")
+            elif fpath == sessions_path and fst.st_size > MAX_SESSIONS_BYTES:
+                file_issues.append(f"{fpath.name}: exceeds 16 MiB")
+        except FileNotFoundError:
+            present_files[fpath.name] = False
+        except OSError as exc:
+            present_files[fpath.name] = False
+            file_issues.append(f"{fpath.name}: {exc}")
+    record_check("ledger_files", dir_ok and not file_issues, "; ".join(file_issues) if file_issues else "ok")
+
+    # 3. Non-blocking shared lock + exact bridge.py schema validation
+    schema_issues: list[str] = []
+    sessions_count = 0
+    events_count = 0
+    if dir_ok and not file_issues:
+        guard = None
+        try:
+            if present_files.get("tokens.lock"):
+                guard = lock_path.open("rb")
+                fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if present_files.get("token-sessions.json"):
+                obj = json.loads(sessions_path.read_bytes())
+                if not isinstance(obj, dict):
+                    schema_issues.append("token-sessions.json root must be object")
+                else:
+                    for k, item in obj.items():
+                        sessions_count += 1
+                        if not isinstance(item, dict) or item.get("tool") not in ("agy", "codex"):
+                            schema_issues.append(f"session {k}: invalid tool/type")
+                            break
+                        for fld in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                            if not _is_valid_bridge_int(item.get(fld)):
+                                schema_issues.append(f"session {k}: invalid {fld}")
+                                break
+                        if schema_issues:
+                            break
+            if present_files.get("token-events.jsonl") and not schema_issues:
+                with events_path.open("rb") as ef:
+                    for idx, raw_ln in enumerate(ef, 1):
+                        if not raw_ln.strip():
+                            continue
+                        events_count += 1
+                        item = json.loads(raw_ln)
+                        if not isinstance(item, dict) or item.get("tool") not in ("agy", "codex"):
+                            schema_issues.append(f"event line {idx}: invalid tool/type")
+                            break
+                        dt.date.fromisoformat(str(item.get("date")))
+                        for fld in ("delta_input", "delta_output", "delta_cache_read", "delta_cache_write"):
+                            if not _is_valid_bridge_int(item.get(fld)):
+                                schema_issues.append(f"event line {idx}: invalid {fld}")
+                                break
+                        if schema_issues:
+                            break
+        except Exception as exc:
+            schema_issues.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            if guard is not None:
+                guard.close()
+    elif not dir_ok:
+        schema_issues.append("skipped (ledger_dir invalid)")
+    else:
+        schema_issues.append("skipped (ledger_files invalid)")
+    record_check(
+        "lock_and_schema",
+        not schema_issues,
+        "; ".join(schema_issues) if schema_issues else f"sessions={sessions_count}, events={events_count}",
+    )
+
+    # 4. AGY global settings.json statusLine wiring (only reads statusLine key)
+    agy_settings_path = home / ".gemini" / "antigravity-cli" / "settings.json"
+    agy_ok = False
+    agy_detail = "missing"
+    try:
+        data = json.loads(agy_settings_path.read_text(encoding="utf-8"))
+        sl = data.get("statusLine") if isinstance(data, dict) else None
+        if isinstance(sl, dict) and sl.get("type") == "command" and "pane-beacon-tokens --agy-statusline" in str(sl.get("command", "")):
+            agy_ok = True
+            agy_detail = str(sl.get("command"))
+        else:
+            agy_detail = "statusLine not wired to pane-beacon-tokens --agy-statusline"
+    except FileNotFoundError:
+        agy_detail = f"missing: {agy_settings_path}"
+    except Exception as exc:
+        agy_detail = f"{type(exc).__name__}: {exc}"
+    record_check("agy_statusline", agy_ok, agy_detail)
+
+    # 5. Codex global config.toml wiring (only inspects mcp_servers.pane_beacon_tokens and tui.status_line_provider)
+    codex_home_env = os.environ.get("CODEX_HOME", "").strip()
+    codex_cfg_path = (pathlib.Path(codex_home_env) if codex_home_env else home / ".codex") / "config.toml"
+    codex_ok = False
+    codex_detail = "missing"
+    try:
+        cfg = tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
+        mcp = cfg.get("mcp_servers", {}) if isinstance(cfg.get("mcp_servers"), dict) else {}
+        srv = mcp.get("pane_beacon_tokens") if isinstance(mcp.get("pane_beacon_tokens"), dict) else None
+        tui = cfg.get("tui", {}) if isinstance(cfg.get("tui"), dict) else {}
+        prov = tui.get("status_line_provider")
+        srv_args = srv.get("args") if isinstance(srv, dict) else None
+        srv_ok = (
+            isinstance(srv, dict)
+            and bool(str(srv.get("command", "")).strip())
+            and isinstance(srv_args, list)
+            and "--codex-mcp" in srv_args
+            and any("pane-beacon-tokens" in str(a) for a in srv_args)
+        )
+        prov_ok = prov == {"server": "pane_beacon_tokens", "tool": "token_statusline"}
+        if srv_ok and prov_ok:
+            codex_ok = True
+            codex_detail = "mcp_servers.pane_beacon_tokens + tui.status_line_provider"
+        else:
+            parts = []
+            if not srv_ok:
+                parts.append("mcp_servers.pane_beacon_tokens missing/invalid")
+            if not prov_ok:
+                parts.append("tui.status_line_provider missing/invalid")
+            codex_detail = "; ".join(parts)
+    except FileNotFoundError:
+        codex_detail = f"missing: {codex_cfg_path}"
+    except Exception as exc:
+        codex_detail = f"{type(exc).__name__}: {exc}"
+    record_check("codex_statusline_mcp", codex_ok, codex_detail)
+
+    # 6. Existing PaneBeacon status.py helper
+    status_py = home / ".local" / "lib" / "pane-beacon" / "status.py"
+    try:
+        sst = status_py.lstat()
+        status_ok = stat.S_ISREG(sst.st_mode)
+        status_detail = str(status_py) if status_ok else "not regular file"
+    except FileNotFoundError:
+        status_ok = False
+        status_detail = f"missing: {status_py}"
+    except OSError as exc:
+        status_ok = False
+        status_detail = str(exc)
+    record_check("status_py", status_ok, status_detail)
+
+    all_ok = all(v["ok"] for v in checks.values())
+    result = {"ok": all_ok, "state_dir": str(directory), "checks": checks}
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for name, info in checks.items():
+            mark = "PASS" if info["ok"] else "FAIL"
+            print(f"[{mark}] {name}: {info['detail']}")
+        print("RESULT:", "PASS" if all_ok else "FAIL")
+    return 0 if all_ok else 1
+
+
+def mode_tui() -> int:
+    import curses
+
+    curses.wrapper(tui_main)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "--agy-statusline":
+        return mode_agy_statusline()
+    if args and args[0] == "--codex-mcp":
+        return mode_codex_mcp()
+    if args and args[0] == "--tui":
+        return mode_tui()
+    if args and args[0] == "--sync":
+        return mode_sync(args[1:])
+    if args and args[0] == "--tmux-status":
+        return mode_tmux_status()
+    if args and args[0] == "--check-capsule":
+        return mode_check_capsule(args[1:])
+    if args and args[0] == "--summary":
+        return mode_summary(args[1:])
+    return mode_summary(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
