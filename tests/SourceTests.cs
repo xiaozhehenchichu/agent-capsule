@@ -198,6 +198,22 @@ static class SourceTests {
             }
         }
 
+        string previewDir = Environment.GetEnvironmentVariable("CAPSULE_PREVIEW_DIR");
+        if (!string.IsNullOrEmpty(previewDir)) {
+            Capsule.RenderPreviewSuite(previewDir);
+            Console.WriteLine("Rendered UI previews to: " + previewDir);
+        } else {
+            string tmpPrev = Path.Combine(Path.GetTempPath(), "ac-prev-" + Guid.NewGuid().ToString("N"));
+            try {
+                Capsule.RenderPreviewSuite(tmpPrev);
+                foreach (var fn in new[] { "1-compact.png", "2-expanded-prompt.png", "3-token-overview.png", "4-token-daily.png" }) {
+                    Check(File.Exists(Path.Combine(tmpPrev, fn)) && new FileInfo(Path.Combine(tmpPrev, fn)).Length > 1000, "preview " + fn);
+                }
+            } finally {
+                if (Directory.Exists(tmpPrev)) Directory.Delete(tmpPrev, true);
+            }
+        }
+
         Console.WriteLine("PASS all AgentCapsule Windows source, protocol, journal, prefs, tray icon, and safety tests");
         return 0;
     }

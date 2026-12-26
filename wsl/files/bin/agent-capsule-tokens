@@ -1637,6 +1637,7 @@ def tmux_cmd(*args: str) -> Any:
 def tui_main(scr: Any) -> None:
     import curses
     import re
+    import time
 
     pane = os.environ.get("TMUX_PANE", "")
     session = ""
@@ -1683,9 +1684,83 @@ def tui_main(scr: Any) -> None:
             pass
 
     scr.timeout(1000)
+    last_stamp: Any = None
+    last_sqlite_sync = 0.0
+    cached_sessions: list[dict[str, Any]] = []
+    cached_events: list[dict[str, Any]] = []
+    cached_ov: dict[str, Any] = {}
+    cached_summary: dict[str, Any] = {}
+    cached_filter_key: Any = None
 
-    def render() -> int:
+    def ui_stamp() -> tuple[Any, ...]:
+        d = state_dir()
+        cs = pathlib.Path.home() / ".codex" / "state_5.sqlite"
+        out: list[Any] = []
+        for p in (d / "token-sessions.json", d / "token-events.jsonl", cs, pathlib.Path(str(cs) + "-wal")):
+            try:
+                st = p.lstat()
+                out.append((st.st_ino, st.st_mtime_ns, st.st_size))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    import unicodedata as _ud
+    def text_cells(s: str) -> int:
+        return sum(0 if _ud.combining(c) else (2 if _ud.east_asian_width(c) in ('F', 'W') else 1) for c in s)
+
+    def make_hbar(a_val: int, c_val: int, width: int, peak: int = 0) -> str:
+        if width < 4:
+            return ""
+        tot = max(0, a_val) + max(0, c_val)
+        if tot <= 0:
+            return "·" * width
+        denom = peak if peak > 0 else tot
+        filled = max(1, min(width, int(round(width * (tot / denom)))))
+        a_len = int(round(filled * (a_val / tot))) if a_val > 0 else 0
+        if a_val > 0 and a_len == 0:
+            a_len = 1
+        c_len = filled - a_len
+        if c_val > 0 and c_len == 0 and a_len > 1:
+            a_len -= 1
+            c_len = 1
+        return ("█" * a_len) + ("▓" * c_len) + ("░" * max(0, width - filled))
+
+    agy_attr = curses.A_BOLD
+    cdx_attr = curses.A_BOLD
+    if curses.has_colors():
+        try:
+            curses.init_pair(5, curses.COLOR_MAGENTA, -1)
+            curses.init_pair(6, curses.COLOR_CYAN, -1)
+            agy_attr = curses.color_pair(5) | curses.A_BOLD
+            cdx_attr = curses.color_pair(6) | curses.A_BOLD
+        except curses.error:
+            pass
+
+    def refresh_cache(force: bool = False) -> None:
+        nonlocal last_stamp, last_sqlite_sync, cached_sessions, cached_events, cached_ov, cached_summary, cached_filter_key
+        now_m = time.monotonic()
+        if force or (now_m - last_sqlite_sync >= 15.0):
+            try:
+                sync_codex_sqlite(force=force)
+            except Exception:
+                pass
+            last_sqlite_sync = now_m
+        st = ui_stamp()
+        if force or st != last_stamp or not cached_ov:
+            cached_sessions, cached_events = load_ledger()
+            cached_ov = compute_cumulative_overview(cached_sessions, cached_events)
+            last_stamp = st
+            cached_filter_key = None
+        f_key = (f_idx, r_idx, last_stamp)
+        if f_key != cached_filter_key:
+            _, f_tool, f_proj = filters[f_idx]
+            _, r_days = ranges[r_idx]
+            cached_summary = compute_summary(cached_sessions, cached_events, days=r_days, tool_filter=f_tool, project_filter=f_proj)
+            cached_filter_key = f_key
+
+    def render(force: bool = False) -> int:
         nonlocal scroll
+        refresh_cache(force=force)
         scr.erase()
         rows, cols = scr.getmaxyx()
 
@@ -1697,59 +1772,67 @@ def tui_main(scr: Any) -> None:
             except curses.error:
                 pass
 
-        try:
-            sync_codex_sqlite()
-        except Exception:
-            pass
-        sessions, events = load_ledger()
-        f_label, f_tool, f_proj = filters[f_idx]
-        r_label, r_days = ranges[r_idx]
+        f_label, _, _ = filters[f_idx]
+        r_label, _ = ranges[r_idx]
         v_label = views[v_idx]
-        summary = compute_summary(sessions, events, days=r_days, tool_filter=f_tool, project_filter=f_proj)
-        ov = compute_cumulative_overview(sessions, events)
+        summary = cached_summary
+        ov = cached_ov
         tot = summary["totals"]
         items = summary["sessions"]
         age = _seconds_since_iso(ov["last_event_ts"])
         live_tag = "● 实时" if (age is not None and age <= 30.0) else now_local().strftime("%H:%M:%S")
-
-        put(0, 1, f"AgentCapsule  /  Token 消耗统计与记录   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
+        brand_prefix = "◆ AgentCapsule  /  Token 统计"
+        put(0, 1, f"{brand_prefix}   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
+        if rows >= 6:
+            put(1, 1, "─" * max(4, min(cols - 3, 120)), dim_attr)
         put(
             2, 1,
             f"今日 {fmt_tok(ov['today']['total_tokens'])}  ·  近7天 {fmt_tok(ov['days_7']['total_tokens'])}  ·  "
             f"历史累计 {fmt_tok(ov['all_time']['total_tokens'])}  ·  选中范围 {fmt_tok(tot['total_tokens'])} (会话 {tot['sessions_count']})",
             accent_attr,
         )
-        put(
-            3, 1,
-            f"AGY: 今日 {fmt_tok(ov['today']['by_tool']['agy'])} / 累计 {fmt_tok(ov['all_time']['by_tool']['agy'])}"
-            f"   |   Codex: 今日 {fmt_tok(ov['today']['by_tool']['codex'])} / 累计 {fmt_tok(ov['all_time']['by_tool']['codex'])}",
-            dim_attr,
-        )
+        all_agy = to_int(ov["all_time"]["by_tool"]["agy"])
+        all_cdx = to_int(ov["all_time"]["by_tool"]["codex"])
+        bar_str = make_hbar(all_agy, all_cdx, 18) if cols >= 88 else ""
+        line3_left = f"✦ AGY 今日 {fmt_tok(ov['today']['by_tool']['agy'])} / 累计 {fmt_tok(all_agy)}"
+        line3_right = f"  │  >_ Codex 今日 {fmt_tok(ov['today']['by_tool']['codex'])} / 累计 {fmt_tok(all_cdx)}"
+        put(3, 1, line3_left, agy_attr)
+        put(3, 1 + text_cells(line3_left), line3_right, cdx_attr)
+        if bar_str:
+            bx = 1 + text_cells(line3_left) + text_cells(line3_right) + 3
+            if bx + 20 < cols - 1:
+                put(3, bx, bar_str, dim_attr)
 
         tbl_hdr_y = 5
         body_top = tbl_hdr_y + 1
         body_h = max(1, rows - body_top - 3)
         if v_idx == 1:
-            hdr_line = " ".join([
+            show_bar = cols >= 86
+            hdr_cols = [
                 pad_cells("日期", 10),
                 pad_cells("AGY", 10, True),
                 pad_cells("Codex", 10, True),
                 pad_cells("当日合计", 10, True),
                 pad_cells("历史滚动累计", 12, True),
-            ])
-            put(tbl_hdr_y, 1, hdr_line, hdr_attr)
+            ]
+            if show_bar:
+                hdr_cols.append(pad_cells("占比趋势 (█AGY ▓Codex)", 22))
+            put(tbl_hdr_y, 1, " ".join(hdr_cols), hdr_attr)
             daily_rows = list(reversed(ov["daily"]))
+            peak_day = max((to_int(r.get("total")) for r in daily_rows), default=0)
             max_scroll = max(0, len(daily_rows) - body_h)
             scroll = min(max(0, scroll), max_scroll)
             for row_i, row in enumerate(daily_rows[scroll : scroll + body_h]):
-                ln = " ".join([
+                cols_out = [
                     pad_cells(row["date"], 10),
                     pad_cells(fmt_tok(row["agy"]), 10, True),
                     pad_cells(fmt_tok(row["codex"]), 10, True),
                     pad_cells(fmt_tok(row["total"]), 10, True),
                     pad_cells(fmt_tok(row["cumulative"]), 12, True),
-                ])
-                put(body_top + row_i, 1, ln, accent_attr if row_i == 0 else 0)
+                ]
+                if show_bar:
+                    cols_out.append(make_hbar(to_int(row["agy"]), to_int(row["codex"]), 20, peak=peak_day))
+                put(body_top + row_i, 1, " ".join(cols_out), accent_attr if row_i == 0 else 0)
         else:
             if cols >= 94:
                 hdr_line = " ".join([
@@ -1789,7 +1872,8 @@ def tui_main(scr: Any) -> None:
                     ts_short = ts_full[:16].replace("T", " ")
                     s_age = _seconds_since_iso(ts_full)
                     is_active = s_age is not None and s_age <= 60.0
-                    tool_lbl = ("●" if is_active else " ") + str(s.get("tool") or "").upper()
+                    tool_str = str(s.get("tool") or "").upper()
+                    tool_lbl = ("●" if is_active else " ") + tool_str
                     if cols >= 94:
                         ln = " ".join([
                             pad_cells(tool_lbl, 7),
@@ -1811,16 +1895,21 @@ def tui_main(scr: Any) -> None:
                             pad_cells(fmt_tok(s.get("output_tokens")), 6, True),
                             pad_cells(fmt_tok(total_tok), 6, True),
                         ])
-                    put(body_top + row_i, 1, ln, live_attr if is_active else 0)
+                    row_attr = live_attr if is_active else 0
+                    put(body_top + row_i, 1, ln, row_attr)
+                    if not is_active:
+                        put(body_top + row_i, 1, pad_cells(tool_lbl, 7), agy_attr if tool_str == "AGY" else cdx_attr)
 
         if rows >= 4:
-            put(rows - 2, 1, status_msg or f"本地目录: {state_dir()}  (每秒自动刷新；仅保存元数据与数字)", dim_attr)
+            put(rows - 2, 1, status_msg or f"本地目录: {state_dir()}  (按需变更刷新 + 15s SQLite 检查；仅保存数字)", dim_attr)
             put(rows - 1, 1, "↑↓/PgUp/PgDn 滚动 · f 筛选 · t 范围 · v 明细/每日累计 · r 同步刷新 · e 导出 · q/Ctrl+q 回首页", title_attr)
         scr.refresh()
         return body_h
 
+    force_next = True
     while True:
-        body_h = render()
+        body_h = render(force=force_next)
+        force_next = False
         try:
             key = scr.get_wch()
         except curses.error:
@@ -1858,6 +1947,7 @@ def tui_main(scr: Any) -> None:
         elif key in ("r", "R"):
             try:
                 sr = sync_codex_sqlite(force=True)
+                force_next = True
                 status_msg = f"已同步刷新 ({now_local().strftime('%H:%M:%S')}, codex+{sr.get('synced', 0)})"
             except Exception:
                 status_msg = f"已刷新 ({now_local().strftime('%H:%M:%S')})"

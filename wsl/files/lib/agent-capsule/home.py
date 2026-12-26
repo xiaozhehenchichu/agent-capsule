@@ -10,6 +10,8 @@ ITEMS = (
     ("Processes", "实时进程"),
     ("QUIT", "暂离工作台，后台继续"),
 )
+STATUS_FILE_RE = re.compile(r"^(Codex|AGY)-([0-9a-f]{16})\.json$")
+ACTIVE_STATES = {"working", "pending"}
 
 
 def tmux(*args):
@@ -30,6 +32,10 @@ def cells(ch):
         if unicodedata.east_asian_width(ch) in ("F", "W")
         else 1
     )
+
+
+def text_cells(text):
+    return sum(cells(ch) for ch in text)
 
 
 def fit(text, width):
@@ -58,6 +64,13 @@ def fmt_tok(val):
     return str(n)
 
 
+def current_boot_id():
+    try:
+        return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def ledger_dir():
     override = os.environ.get("AGENT_CAPSULE_STATE_DIR", "").strip()
     if override:
@@ -68,18 +81,63 @@ def ledger_dir():
     return pathlib.Path.home() / ".local" / "state" / "agent-capsule"
 
 
-def ledger_stamp(d):
+def status_dir():
+    return ledger_dir()
+
+
+def state_stamp(led_d, stat_d):
     out = []
     for name in ("token-sessions.json", "token-events.jsonl"):
         try:
-            st = (d / name).lstat()
-            out.append((st.st_ino, st.st_mtime_ns, st.st_size))
+            st = (led_d / name).lstat()
+            out.append((name, st.st_ino, st.st_mtime_ns, st.st_size))
         except OSError:
-            out.append(None)
+            out.append((name, None))
+    try:
+        if stat_d.is_dir():
+            files = []
+            for p in sorted(stat_d.iterdir()):
+                if STATUS_FILE_RE.match(p.name):
+                    try:
+                        st = p.lstat()
+                        files.append((p.name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        pass
+            out.append(("status", tuple(files)))
+    except OSError:
+        out.append(("status", None))
     return tuple(out)
 
 
-def read_token_strip(d):
+def read_agent_states(stat_d, boot_id):
+    best = {}
+    try:
+        if not stat_d.is_dir():
+            return best
+        for p in stat_d.iterdir():
+            m = STATUS_FILE_RE.match(p.name)
+            if not m:
+                continue
+            tool = m.group(1)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                st = str(data.get("state") or "")
+                ts = float(data.get("ts") or 0)
+                bt = str(data.get("boot") or "")
+            except (OSError, ValueError, TypeError):
+                continue
+            if st not in ("working", "pending", "reply", "interrupted", "error", "ended"):
+                continue
+            if st in ACTIVE_STATES and boot_id and bt != boot_id:
+                continue
+            if tool not in best or ts > best[tool][1]:
+                best[tool] = (st, ts)
+    except OSError:
+        pass
+    return best
+
+
+def read_token_data(d):
     today = datetime.datetime.now().astimezone().date()
     cutoff = today - datetime.timedelta(days=6)
     all_agy = all_cdx = t1 = t7 = 0
@@ -119,8 +177,53 @@ def read_token_strip(d):
                             t1 += dtot
     except (OSError, ValueError, TypeError):
         pass
-    all_tot = all_agy + all_cdx
-    return f"Token 实时: 今日 {fmt_tok(t1)}  ·  近7天 {fmt_tok(t7)}  ·  累计 {fmt_tok(all_tot)}  (AGY {fmt_tok(all_agy)} / Codex {fmt_tok(all_cdx)})"
+    return {
+        "t1": t1,
+        "t7": t7,
+        "agy": all_agy,
+        "cdx": all_cdx,
+        "all": all_agy + all_cdx,
+    }
+
+
+def make_prop_bar(agy_val, cdx_val, width=14):
+    tot = agy_val + cdx_val
+    if tot <= 0 or width < 4:
+        return "·" * max(0, width)
+    a_len = int(round(width * (agy_val / tot))) if agy_val > 0 else 0
+    if agy_val > 0 and a_len == 0:
+        a_len = 1
+    c_len = width - a_len
+    if cdx_val > 0 and c_len == 0 and a_len > 1:
+        a_len -= 1
+        c_len = 1
+    return ("█" * a_len) + ("▓" * c_len)
+
+
+def format_status_badge(tool, wins_now, states_map):
+    running = tool in wins_now
+    info = states_map.get(tool)
+    if not running:
+        return ("◌ [按需启动]", "dim")
+    if not info:
+        return ("○ 空闲 [运行中]", "dim")
+    st, ts = info
+    hhmm = ""
+    if ts > 1_600_000_000:
+        try:
+            hhmm = " " + datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+        except (OSError, ValueError, OverflowError):
+            hhmm = ""
+    if st == "working":
+        return ("● 执行中 [运行中]", "blue")
+    if st == "pending":
+        return ("◆ 等待中 [运行中]", "gold")
+    if st == "reply":
+        return (f"✓ 已完成{hhmm} [运行中]", "green")
+    if st in ("error", "interrupted"):
+        label = "异常" if st == "error" else "已中断"
+        return (f"! {label}{hhmm} [运行中]", "red")
+    return ("○ 空闲 [运行中]", "dim")
 
 
 def main(scr):
@@ -135,16 +238,37 @@ def main(scr):
         curses.curs_set(0)
     except curses.error:
         pass
-    title = curses.A_BOLD
-    picked = curses.A_REVERSE | curses.A_BOLD
+
+    attrs = {
+        "brand": curses.A_BOLD,
+        "title": curses.A_BOLD,
+        "picked": curses.A_REVERSE | curses.A_BOLD,
+        "dim": curses.A_DIM,
+        "purple": curses.A_BOLD,
+        "blue": curses.A_BOLD,
+        "green": curses.A_BOLD,
+        "gold": curses.A_BOLD,
+        "red": curses.A_BOLD,
+    }
     if curses.has_colors():
         curses.start_color()
         try:
             curses.use_default_colors()
             curses.init_pair(1, curses.COLOR_CYAN, -1)
-            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_YELLOW)
-            title = curses.color_pair(1) | curses.A_BOLD
-            picked = curses.color_pair(2) | curses.A_BOLD
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(3, curses.COLOR_MAGENTA, -1)
+            curses.init_pair(4, curses.COLOR_GREEN, -1)
+            curses.init_pair(5, curses.COLOR_YELLOW, -1)
+            curses.init_pair(6, curses.COLOR_RED, -1)
+            curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+            attrs["brand"] = curses.color_pair(7) | curses.A_BOLD
+            attrs["title"] = curses.color_pair(1) | curses.A_BOLD
+            attrs["picked"] = curses.color_pair(2) | curses.A_BOLD
+            attrs["purple"] = curses.color_pair(3) | curses.A_BOLD
+            attrs["blue"] = curses.color_pair(1) | curses.A_BOLD
+            attrs["green"] = curses.color_pair(4) | curses.A_BOLD
+            attrs["gold"] = curses.color_pair(5) | curses.A_BOLD
+            attrs["red"] = curses.color_pair(6) | curses.A_BOLD
         except curses.error:
             pass
 
@@ -153,10 +277,13 @@ def main(scr):
     message = ""
     scr.timeout(1000)
 
-    state_d = ledger_dir()
-    last_stamp = ledger_stamp(state_d)
+    boot_id = current_boot_id()
+    led_d = ledger_dir()
+    stat_d = status_dir()
+    last_stamp = state_stamp(led_d, stat_d)
     last_poll = time.monotonic()
-    token_line = read_token_strip(state_d)
+    tok_data = read_token_data(led_d)
+    agent_states = read_agent_states(stat_d, boot_id)
 
     here = pathlib.Path.cwd().resolve()
     try:
@@ -226,45 +353,96 @@ def main(scr):
 
     wins_now = open_windows()
 
+    def activate_item(idx):
+        nonlocal wins_now
+        target = ITEMS[idx][0]
+        if target == "QUIT":
+            return leave()
+        if target in ("AGY", "Codex") and not ensure_agent_window(target):
+            return f"{target} 启动失败，请检查环境。"
+        if tmux("select-window", "-t", "=" + session + ":" + target).returncode:
+            return "这个窗口已关闭，重开工作台后再查看。"
+        wins_now = open_windows()
+        return ""
+
     def show():
         scr.erase()
         rows, cols = scr.getmaxyx()
 
-        def line(y, s, attr=0, x=1):
-            if not 0 <= y < rows or cols < 4:
+        def put(y, x, s, attr=0):
+            if not 0 <= y < rows or cols < 4 or x >= cols - 1:
                 return
-            limit = cols - 2
             try:
-                scr.addstr(y, x, fit(s, max(0, limit - x)), attr)
+                scr.addstr(y, x, fit(s, max(0, cols - 2 - x)), attr)
             except curses.error:
                 pass
 
-        line(0, "AgentCapsule  /  工作台", title)
-        if rows > 9:
-            line(1, "项目  " + short, curses.A_DIM)
-        if rows > 11:
-            line(2, token_line, title)
-        first = 4 if rows > 11 else (3 if rows > 9 else 1)
+        rule_w = max(4, min(cols - 3, 96))
+        brand = " ◆ AgentCapsule "
+        put(0, 1, brand, attrs["brand"])
+        clock_s = datetime.datetime.now().strftime("%H:%M")
+        put(0, 1 + text_cells(brand) + 2, f"/  工作台   {short}", attrs["dim"])
+        if cols > 48:
+            put(0, cols - 2 - len(clock_s), clock_s, attrs["dim"])
+
+        if rows > 10:
+            put(1, 1, "─" * rule_w, attrs["dim"])
+
+        if rows > 12:
+            bar = make_prop_bar(tok_data["agy"], tok_data["cdx"], 12) if cols >= 68 else ""
+            tok_txt = (
+                f"Token 实时  今日 {fmt_tok(tok_data['t1'])} · 近7天 {fmt_tok(tok_data['t7'])}"
+                f" · 累计 {fmt_tok(tok_data['all'])}"
+            )
+            put(2, 1, tok_txt, attrs["title"])
+            if cols >= 78:
+                put(3, 1, f"✦ AGY {fmt_tok(tok_data['agy'])}", attrs["purple"])
+                put(3, 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2, f"│  >_ Codex {fmt_tok(tok_data['cdx'])}", attrs["blue"])
+                tail_x = 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2 + text_cells(f"│  >_ Codex {fmt_tok(tok_data['cdx'])}") + 3
+                if bar and tail_x + 12 < cols - 2:
+                    put(3, tail_x, bar, attrs["dim"])
+            put(4, 1, "─" * rule_w, attrs["dim"])
+            first = 5
+        elif rows > 9:
+            first = 2
+        else:
+            first = 1
+
         count = max(1, min(len(ITEMS), rows - first - 3))
         start = min(max(i - count + 1, 0), len(ITEMS) - count)
         for j in range(start, start + count):
             name, desc = ITEMS[j]
+            row_y = first + j - start
+            selected = (i == j)
+            num_tag = f"{j + 1}"
+            icon = "✦" if name == "AGY" else (">" if name == "Codex" else "·")
             if name in ("AGY", "Codex"):
-                tag = "[运行中]" if name in wins_now else "[按需启动]"
-                label = f"{name:<10}  {desc} {tag}"
+                badge_txt, badge_key = format_status_badge(name, wins_now, agent_states)
+                prefix = f"{'▶' if selected else ' '} [{num_tag}] {icon} {name:<9} {desc}"
+                if selected:
+                    put(row_y, 1, f"{prefix}  {badge_txt}", attrs["picked"])
+                else:
+                    put(row_y, 1, prefix, 0)
+                    put(row_y, 1 + text_cells(f"  [{num_tag}] "), f"{icon} {name}", attrs["purple"] if name == "AGY" else attrs["blue"])
+                    bx = 1 + text_cells(prefix) + 2
+                    if bx + 4 < cols - 1:
+                        put(row_y, bx, badge_txt, attrs[badge_key])
             else:
-                label = f"{name:<10}  {desc}"
-            line(first + j - start, ("▶ " if i == j else "  ") + label, picked if i == j else 0)
+                line_s = f"{'▶' if selected else ' '} [{num_tag}] {icon} {name:<9} {desc}"
+                put(row_y, 1, line_s, attrs["picked"] if selected else 0)
 
+        if rows >= 6:
+            put(rows - 3, 1, "─" * rule_w, attrs["dim"])
         if command is not None:
-            line(rows - 2, command + " ▌", title)
-            line(rows - 1, "Enter 确认  ·  Esc 取消")
+            put(rows - 2, 1, command + " ▌", attrs["title"])
+            put(rows - 1, 1, "Enter 确认  ·  Esc 取消", attrs["dim"])
         else:
-            line(rows - 2, message or "↑↓ 选择  ·  Enter 进入  ·  n/Ctrl+n 新会话  ·  Ctrl+q 暂离", title)
-            line(
+            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · n/Ctrl+n 新会话 · Ctrl+q 暂离", attrs["title"])
+            put(
                 rows - 1,
+                1,
                 "AGY/Codex：↑↓ 自动预览右侧对话(Ctrl+b P 开关) · Ctrl+q 返回 · Ctrl+b T Tokens",
-                curses.A_DIM,
+                attrs["dim"],
             )
         scr.refresh()
 
@@ -283,10 +461,11 @@ def main(scr):
                 if cur_wins != wins_now:
                     wins_now = cur_wins
                     dirty = True
-                cur_stamp = ledger_stamp(state_d)
+                cur_stamp = state_stamp(led_d, stat_d)
                 if cur_stamp != last_stamp:
                     last_stamp = cur_stamp
-                    token_line = read_token_strip(state_d)
+                    tok_data = read_token_data(led_d)
+                    agent_states = read_agent_states(stat_d, boot_id)
                     dirty = True
             continue
         dirty = True
@@ -304,10 +483,13 @@ def main(scr):
                 command += key
             continue
         message = ""
-        if key in (curses.KEY_UP, curses.KEY_LEFT):
+        if key in (curses.KEY_UP, curses.KEY_LEFT, "k", "K"):
             i = (i - 1) % len(ITEMS)
-        elif key in (curses.KEY_DOWN, curses.KEY_RIGHT):
+        elif key in (curses.KEY_DOWN, curses.KEY_RIGHT, "j", "J"):
             i = (i + 1) % len(ITEMS)
+        elif isinstance(key, str) and key in ("1", "2", "3", "4", "5", "6"):
+            i = int(key) - 1
+            message = activate_item(i)
         elif key == "/":
             command = "/"
         elif key == "q":
@@ -315,15 +497,7 @@ def main(scr):
         elif key in ("n", "\x0e"):
             message = new_session_for(ITEMS[i][0])
         elif key in ("\n", "\r", curses.KEY_ENTER):
-            target = ITEMS[i][0]
-            if target == "QUIT":
-                message = leave()
-            elif target in ("AGY", "Codex") and not ensure_agent_window(target):
-                message = f"{target} 启动失败，请检查环境。"
-            elif tmux("select-window", "-t", "=" + session + ":" + target).returncode:
-                message = "这个窗口已关闭，重开工作台后再查看。"
-            else:
-                wins_now = open_windows()
+            message = activate_item(i)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -17,24 +18,38 @@ static partial class Capsule {
     const string WakeEventName = @"Local\AgentCapsuleWake1";
     const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunRegName = "AgentCapsule";
+    const string BrandTitle = "AgentCapsule";
     const int PollIntervalMs = 3000;
+    const int AnimIntervalMs = 50;
+    const double FlashSeconds = 6.0;
 
-    static readonly Color Surface = Color.FromArgb(24, 27, 36);
-    static readonly Color SurfaceHover = Color.FromArgb(32, 36, 48);
-    static readonly Color CardBg = Color.FromArgb(35, 39, 51);
-    static readonly Color CardHover = Color.FromArgb(44, 49, 64);
-    static readonly Color EdgeIdle = Color.FromArgb(64, 71, 88);
-    static readonly Color EdgeHover = Color.FromArgb(96, 105, 130);
-    static readonly Color Divider = Color.FromArgb(49, 54, 68);
-    static readonly Color Ink = Color.FromArgb(245, 247, 251);
-    static readonly Color Secondary = Color.FromArgb(172, 181, 198);
-    static readonly Color Subtle = Color.FromArgb(124, 133, 152);
-    static readonly Color Blue = Color.FromArgb(118, 194, 255);
-    static readonly Color Purple = Color.FromArgb(192, 172, 255);
-    static readonly Color Green = Color.FromArgb(98, 224, 180);
-    static readonly Color Gold = Color.FromArgb(252, 202, 112);
-    static readonly Color Red = Color.FromArgb(250, 132, 144);
-    static readonly Color OffDot = Color.FromArgb(80, 86, 102);
+    // Obsidian Aura palette
+    static readonly Color BgTop = Color.FromArgb(24, 29, 44);
+    static readonly Color BgBottom = Color.FromArgb(14, 17, 27);
+    static readonly Color HeaderTop = Color.FromArgb(30, 36, 55);
+    static readonly Color HeaderBottom = Color.FromArgb(22, 26, 40);
+    static readonly Color Surface = Color.FromArgb(20, 24, 37);
+    static readonly Color SurfaceHover = Color.FromArgb(34, 41, 61);
+    static readonly Color WellBg = Color.FromArgb(15, 18, 28);
+    static readonly Color CardTop = Color.FromArgb(32, 38, 56);
+    static readonly Color CardBottom = Color.FromArgb(25, 30, 45);
+    static readonly Color CardHoverTop = Color.FromArgb(41, 49, 71);
+    static readonly Color CardHoverBot = Color.FromArgb(32, 38, 56);
+    static readonly Color EdgeIdle = Color.FromArgb(52, 61, 86);
+    static readonly Color EdgeHover = Color.FromArgb(84, 98, 134);
+    static readonly Color InnerHighlight = Color.FromArgb(22, 255, 255, 255);
+    static readonly Color Divider = Color.FromArgb(40, 47, 68);
+    static readonly Color Ink = Color.FromArgb(244, 247, 253);
+    static readonly Color Secondary = Color.FromArgb(168, 179, 202);
+    static readonly Color Subtle = Color.FromArgb(112, 124, 150);
+    static readonly Color Purple = Color.FromArgb(190, 162, 255);
+    static readonly Color PurpleDeep = Color.FromArgb(132, 98, 245);
+    static readonly Color Blue = Color.FromArgb(106, 202, 255);
+    static readonly Color BlueDeep = Color.FromArgb(44, 146, 245);
+    static readonly Color Green = Color.FromArgb(88, 232, 178);
+    static readonly Color Gold = Color.FromArgb(255, 204, 102);
+    static readonly Color Red = Color.FromArgb(255, 122, 138);
+    static readonly Color OffDot = Color.FromArgb(74, 82, 104);
 
     static Color StateColor(string state) {
         switch (state) {
@@ -45,6 +60,16 @@ static partial class Capsule {
             case "error": return Red;
             default: return Secondary;
         }
+    }
+
+    static Color BlendColor(Color a, Color b, float t) {
+        if (t <= 0f) return a;
+        if (t >= 1f) return b;
+        int alpha = (int)Math.Round(a.A + (b.A - a.A) * t);
+        int red = (int)Math.Round(a.R + (b.R - a.R) * t);
+        int green = (int)Math.Round(a.G + (b.G - a.G) * t);
+        int blue = (int)Math.Round(a.B + (b.B - a.B) * t);
+        return Color.FromArgb(alpha, red, green, blue);
     }
 
     static bool IsAutoStartEnabled() {
@@ -103,7 +128,7 @@ static partial class Capsule {
     }
 
     static Bitmap RenderFallbackAppBitmap(int size) {
-        var bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(bmp)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
@@ -123,7 +148,7 @@ static partial class Capsule {
     }
 
     static Icon BuildTrayStatusIcon(Bitmap baseIconBmp, string stateKey) {
-        var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(bmp)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -134,19 +159,19 @@ static partial class Capsule {
             float cx = 24.5f;
             float cy = 24.5f;
             float r = 6.0f;
-            using (var ring = new SolidBrush(Color.FromArgb(24, 28, 40))) {
+            using (var ring = new SolidBrush(BgBottom)) {
                 g.FillEllipse(ring, cx - r - 1.8f, cy - r - 1.8f, (r + 1.8f) * 2f, (r + 1.8f) * 2f);
             }
             if (stateKey == "working") {
                 using (var b = new SolidBrush(Blue)) g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
-                using (var core = new SolidBrush(Color.FromArgb(225, 245, 255))) {
+                using (var core = new SolidBrush(Color.FromArgb(232, 248, 255))) {
                     g.FillEllipse(core, cx - 2.3f, cy - 2.3f, 4.6f, 4.6f);
                 }
             } else if (stateKey == "pending") {
                 using (var b = new SolidBrush(Gold)) g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
             } else if (stateKey == "reply") {
                 using (var b = new SolidBrush(Green)) g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
-                using (var pen = new Pen(Color.FromArgb(18, 30, 26), 1.9f)) {
+                using (var pen = new Pen(Color.FromArgb(14, 28, 22), 1.9f)) {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
                     pen.LineJoin = LineJoin.Round;
@@ -175,8 +200,8 @@ static partial class Capsule {
     static GraphicsPath RoundPath(float x, float y, float w, float h, float r) {
         var path = new GraphicsPath();
         float d = Math.Min(r * 2f, Math.Min(w, h));
-        if (d < 1f) {
-            path.AddRectangle(new RectangleF(x, y, w, h));
+        if (d < 1f || w < 1f || h < 1f) {
+            path.AddRectangle(new RectangleF(x, y, Math.Max(0.1f, w), Math.Max(0.1f, h)));
             return path;
         }
         path.AddArc(x, y, d, d, 180, 90);
@@ -188,14 +213,60 @@ static partial class Capsule {
     }
 
     static void FillRound(Graphics g, float x, float y, float w, float h, float r, Color fill, Color border) {
+        if (w < 0.5f || h < 0.5f) return;
         using (var path = RoundPath(x, y, w, h, r)) {
-            if (!fill.IsEmpty) {
+            if (!fill.IsEmpty && fill.A > 0) {
                 using (var b = new SolidBrush(fill)) g.FillPath(b, path);
             }
-            if (!border.IsEmpty) {
+            if (!border.IsEmpty && border.A > 0) {
                 using (var p = new Pen(border, 1f)) g.DrawPath(p, path);
             }
         }
+    }
+
+    static void FillGradientRound(Graphics g, float x, float y, float w, float h, float r,
+                                  Color top, Color bottom, Color border, bool topSheen) {
+        if (w < 1f || h < 1f) return;
+        var rect = new RectangleF(x, y, w, h);
+        using (var path = RoundPath(x, y, w, h, r)) {
+            using (var brush = new LinearGradientBrush(rect, top, bottom, LinearGradientMode.Vertical)) {
+                g.FillPath(brush, path);
+            }
+            if (topSheen && w > 8f && h > 4f) {
+                GraphicsState st = g.Save();
+                try {
+                    g.SetClip(path, CombineMode.Intersect);
+                    using (var sheenPen = new Pen(InnerHighlight, 1f)) {
+                        float inset = Math.Min(r * 0.65f, 8f);
+                        g.DrawLine(sheenPen, x + inset, y + 0.8f, x + w - inset, y + 0.8f);
+                    }
+                } finally {
+                    g.Restore(st);
+                }
+            }
+            if (!border.IsEmpty && border.A > 0) {
+                using (var p = new Pen(border, 1f)) g.DrawPath(p, path);
+            }
+        }
+    }
+
+    static void DrawAmbientGlow(Graphics g, float cx, float cy, float rx, float ry, Color centerColor) {
+        if (rx < 1f || ry < 1f || centerColor.A == 0) return;
+        using (var path = new GraphicsPath()) {
+            path.AddEllipse(cx - rx, cy - ry, rx * 2f, ry * 2f);
+            using (var pgb = new PathGradientBrush(path)) {
+                pgb.CenterPoint = new PointF(cx, cy);
+                pgb.CenterColor = centerColor;
+                pgb.SurroundColors = new[] { Color.FromArgb(0, centerColor) };
+                g.FillPath(pgb, path);
+            }
+        }
+    }
+
+    static void DrawPill(Graphics g, float x, float y, float w, float h, string text,
+                         Color fg, Color bg, Color border, string fontFamily, float fontSize, bool bold) {
+        FillRound(g, x, y, w, h, h / 2f, bg, border);
+        DrawText(g, text, new RectangleF(x, y, w, h), fontSize, fg, fontFamily, bold, false, true);
     }
 
     static void DrawBrandLogo(Graphics g, float x, float y, float size) {
@@ -203,20 +274,22 @@ static partial class Capsule {
         using (var path = RoundPath(x + 0.5f, y + 0.5f, size - 1f, size - 1f, r))
         using (var bg = new LinearGradientBrush(
             new RectangleF(x, y, size, size),
-            Color.FromArgb(40, 48, 72),
-            Color.FromArgb(21, 25, 37),
+            Color.FromArgb(35, 44, 72),
+            Color.FromArgb(16, 20, 32),
             LinearGradientMode.ForwardDiagonal))
-        using (var border = new Pen(Color.FromArgb(92, 106, 146), Math.Max(0.9f, size * 0.045f))) {
+        using (var border = new Pen(Color.FromArgb(98, 114, 158), Math.Max(0.9f, size * 0.045f))) {
             g.FillPath(bg, path);
+            DrawAmbientGlow(g, x + size * 0.30f, y + size * 0.45f, size * 0.32f, size * 0.32f, Color.FromArgb(72, PurpleDeep));
+            DrawAmbientGlow(g, x + size * 0.66f, y + size * 0.49f, size * 0.30f, size * 0.30f, Color.FromArgb(62, BlueDeep));
             g.DrawPath(border, path);
         }
-        DrawAgyIcon(g, x + size * 0.31f, y + size * 0.48f, size * 0.20f, Purple);
-        DrawCodexIcon(g, x + size * 0.65f, y + size * 0.48f, size * 0.16f, Blue);
-        float dr = Math.Max(1.6f, size * 0.105f);
-        float dx = x + size * 0.78f;
-        float dy = y + size * 0.78f;
-        using (var ring = new SolidBrush(Color.FromArgb(22, 26, 38))) {
-            g.FillEllipse(ring, dx - dr - 0.8f, dy - dr - 0.8f, (dr + 0.8f) * 2f, (dr + 0.8f) * 2f);
+        DrawAgyIcon(g, x + size * 0.305f, y + size * 0.475f, size * 0.21f, Purple);
+        DrawCodexIcon(g, x + size * 0.655f, y + size * 0.48f, size * 0.17f, Blue);
+        float dr = Math.Max(1.8f, size * 0.11f);
+        float dx = x + size * 0.79f;
+        float dy = y + size * 0.785f;
+        using (var ring = new SolidBrush(Color.FromArgb(16, 20, 32))) {
+            g.FillEllipse(ring, dx - dr - 0.9f, dy - dr - 0.9f, (dr + 0.9f) * 2f, (dr + 0.9f) * 2f);
         }
         using (var dot = new SolidBrush(Green)) {
             g.FillEllipse(dot, dx - dr, dy - dr, dr * 2f, dr * 2f);
@@ -224,7 +297,7 @@ static partial class Capsule {
     }
 
     static void DrawAgyIcon(Graphics g, float cx, float cy, float r, Color color) {
-        float k = r * 0.32f;
+        float k = r * 0.30f;
         var pts = new[] {
             new PointF(cx, cy - r),
             new PointF(cx + k, cy - k),
@@ -239,37 +312,38 @@ static partial class Capsule {
     }
 
     static void DrawCodexIcon(Graphics g, float cx, float cy, float r, Color color) {
-        float sw = Math.Max(1.35f, r * 0.36f);
+        float sw = Math.Max(1.35f, r * 0.38f);
         using (var pen = new Pen(color, sw)) {
             pen.StartCap = LineCap.Round;
             pen.EndCap = LineCap.Round;
             pen.LineJoin = LineJoin.Round;
             g.DrawLines(pen, new[] {
-                new PointF(cx - r * 0.72f, cy - r * 0.68f),
-                new PointF(cx + r * 0.08f, cy - r * 0.05f),
-                new PointF(cx - r * 0.72f, cy + r * 0.58f)
+                new PointF(cx - r * 0.74f, cy - r * 0.68f),
+                new PointF(cx + r * 0.10f, cy - r * 0.04f),
+                new PointF(cx - r * 0.74f, cy + r * 0.60f)
             });
-            g.DrawLine(pen, cx + r * 0.20f, cy + r * 0.72f, cx + r * 0.85f, cy + r * 0.72f);
+            g.DrawLine(pen, cx + r * 0.18f, cy + r * 0.72f, cx + r * 0.88f, cy + r * 0.72f);
         }
     }
 
-    static void DrawStatusGlyph(Graphics g, float cx, float cy, float r, string state, bool panelOpen, bool connected) {
+    static void DrawStatusGlyph(Graphics g, float cx, float cy, float r, string state, bool panelOpen, bool connected, float phase) {
         if (!connected) {
-            using (var b = new SolidBrush(OffDot)) g.FillEllipse(b, cx - r * 0.68f, cy - r * 0.68f, r * 1.36f, r * 1.36f);
+            using (var b = new SolidBrush(OffDot)) g.FillEllipse(b, cx - r * 0.62f, cy - r * 0.62f, r * 1.24f, r * 1.24f);
             return;
         }
         if (string.IsNullOrEmpty(state)) {
             if (panelOpen) {
-                using (var p = new Pen(Secondary, 1.5f)) g.DrawEllipse(p, cx - r * 0.68f, cy - r * 0.68f, r * 1.36f, r * 1.36f);
+                using (var p = new Pen(Secondary, 1.45f)) g.DrawEllipse(p, cx - r * 0.66f, cy - r * 0.66f, r * 1.32f, r * 1.32f);
             } else {
-                using (var b = new SolidBrush(OffDot)) g.FillEllipse(b, cx - r * 0.62f, cy - r * 0.62f, r * 1.24f, r * 1.24f);
+                using (var b = new SolidBrush(OffDot)) g.FillEllipse(b, cx - r * 0.56f, cy - r * 0.56f, r * 1.12f, r * 1.12f);
             }
             return;
         }
         Color c = StateColor(state);
+        float pulse = (float)(0.5 + 0.5 * Math.Sin(phase));
         if (state == "reply") {
-            using (var halo = new SolidBrush(Color.FromArgb(46, c))) g.FillEllipse(halo, cx - r, cy - r, r * 2f, r * 2f);
-            using (var ring = new Pen(Color.FromArgb(190, c), 1.0f)) g.DrawEllipse(ring, cx - r, cy - r, r * 2f, r * 2f);
+            using (var halo = new SolidBrush(Color.FromArgb(42, c))) g.FillEllipse(halo, cx - r - 0.8f, cy - r - 0.8f, (r + 0.8f) * 2f, (r + 0.8f) * 2f);
+            using (var ring = new Pen(Color.FromArgb(195, c), 1.0f)) g.DrawEllipse(ring, cx - r, cy - r, r * 2f, r * 2f);
             using (var pen = new Pen(c, 1.55f)) {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -281,16 +355,24 @@ static partial class Capsule {
                 });
             }
         } else if (state == "working") {
-            using (var halo = new SolidBrush(Color.FromArgb(44, c))) g.FillEllipse(halo, cx - r - 1.2f, cy - r - 1.2f, (r + 1.2f) * 2f, (r + 1.2f) * 2f);
-            using (var arc = new Pen(c, 1.4f)) {
+            float hr = r + 1.1f + pulse * 1.5f;
+            int ha = (int)(26 + pulse * 30);
+            using (var halo = new SolidBrush(Color.FromArgb(ha, c))) g.FillEllipse(halo, cx - hr, cy - hr, hr * 2f, hr * 2f);
+            float startDeg = ((phase * 115f) - 55f) % 360f;
+            using (var track = new Pen(Color.FromArgb(55, c), 1.35f)) g.DrawEllipse(track, cx - r, cy - r, r * 2f, r * 2f);
+            using (var arc = new Pen(c, 1.55f)) {
                 arc.StartCap = LineCap.Round;
                 arc.EndCap = LineCap.Round;
-                g.DrawArc(arc, cx - r, cy - r, r * 2f, r * 2f, -55f, 235f);
+                g.DrawArc(arc, cx - r, cy - r, r * 2f, r * 2f, startDeg, 220f);
             }
-            using (var dot = new SolidBrush(c)) g.FillEllipse(dot, cx - r * 0.42f, cy - r * 0.42f, r * 0.84f, r * 0.84f);
+            using (var dot = new SolidBrush(Color.FromArgb(225, 245, 255))) {
+                g.FillEllipse(dot, cx - r * 0.36f, cy - r * 0.36f, r * 0.72f, r * 0.72f);
+            }
         } else if (state == "pending") {
-            using (var halo = new SolidBrush(Color.FromArgb(42, c))) g.FillEllipse(halo, cx - r, cy - r, r * 2f, r * 2f);
-            using (var ring = new Pen(c, 1.25f)) g.DrawEllipse(ring, cx - r * 0.85f, cy - r * 0.85f, r * 1.7f, r * 1.7f);
+            float hr = r + 0.8f + pulse * 1.6f;
+            int ha = (int)(30 + pulse * 38);
+            using (var halo = new SolidBrush(Color.FromArgb(ha, c))) g.FillEllipse(halo, cx - hr, cy - hr, hr * 2f, hr * 2f);
+            using (var ring = new Pen(c, 1.25f)) g.DrawEllipse(ring, cx - r * 0.86f, cy - r * 0.86f, r * 1.72f, r * 1.72f);
             using (var hand = new Pen(c, 1.3f)) {
                 hand.StartCap = LineCap.Round;
                 hand.EndCap = LineCap.Round;
@@ -299,15 +381,15 @@ static partial class Capsule {
             }
         } else if (state == "error") {
             using (var halo = new SolidBrush(Color.FromArgb(44, c))) g.FillEllipse(halo, cx - r, cy - r, r * 2f, r * 2f);
-            using (var ring = new Pen(Color.FromArgb(200, c), 1.0f)) g.DrawEllipse(ring, cx - r, cy - r, r * 2f, r * 2f);
+            using (var ring = new Pen(Color.FromArgb(205, c), 1.0f)) g.DrawEllipse(ring, cx - r, cy - r, r * 2f, r * 2f);
             using (var pen = new Pen(c, 1.6f)) {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
-                g.DrawLine(pen, cx, cy - r * 0.48f, cx, cy + r * 0.12f);
+                g.DrawLine(pen, cx, cy - r * 0.48f, cx, cy + r * 0.10f);
             }
             using (var dot = new SolidBrush(c)) g.FillEllipse(dot, cx - 1.0f, cy + r * 0.30f, 2.0f, 2.0f);
         } else if (state == "interrupted") {
-            using (var halo = new SolidBrush(Color.FromArgb(44, c))) g.FillEllipse(halo, cx - r, cy - r, r * 2f, r * 2f);
+            using (var halo = new SolidBrush(Color.FromArgb(42, c))) g.FillEllipse(halo, cx - r, cy - r, r * 2f, r * 2f);
             using (var ring = new Pen(c, 1.2f)) g.DrawEllipse(ring, cx - r * 0.88f, cy - r * 0.88f, r * 1.76f, r * 1.76f);
             using (var slash = new Pen(c, 1.35f)) {
                 slash.StartCap = LineCap.Round;
@@ -320,32 +402,42 @@ static partial class Capsule {
     }
 
     static void DrawTokenBarsIcon(Graphics g, float x, float y, float size) {
-        FillRound(g, x, y, size, size, 6f, Color.FromArgb(46, 52, 69), Divider);
-        float bw = 3.2f;
-        float gap = 2.6f;
+        FillGradientRound(g, x, y, size, size, 7f, Color.FromArgb(44, 52, 76), Color.FromArgb(26, 31, 48), EdgeIdle, true);
+        float bw = 3.6f;
+        float gap = 3.0f;
         float startX = x + (size - (bw * 3f + gap * 2f)) / 2f;
-        float baseY = y + size - 5.5f;
-        float h1 = size * 0.32f;
-        float h2 = size * 0.52f;
-        float h3 = size * 0.40f;
-        FillRound(g, startX, baseY - h1, bw, h1, 1.4f, Purple, Color.Empty);
-        FillRound(g, startX + bw + gap, baseY - h2, bw, h2, 1.4f, Blue, Color.Empty);
-        FillRound(g, startX + (bw + gap) * 2f, baseY - h3, bw, h3, 1.4f, Green, Color.Empty);
+        float baseY = y + size - 6.0f;
+        float h1 = size * 0.34f;
+        float h2 = size * 0.56f;
+        float h3 = size * 0.42f;
+        FillRound(g, startX, baseY - h1, bw, h1, 1.6f, Purple, Color.Empty);
+        FillRound(g, startX + bw + gap, baseY - h2, bw, h2, 1.6f, Blue, Color.Empty);
+        FillRound(g, startX + (bw + gap) * 2f, baseY - h3, bw, h3, 1.6f, Green, Color.Empty);
     }
 
-    static void DrawRefreshIcon(Graphics g, float cx, float cy, float r, Color color) {
-        using (var pen = new Pen(color, 1.45f)) {
-            pen.StartCap = LineCap.Round;
-            pen.EndCap = LineCap.Round;
-            pen.LineJoin = LineJoin.Round;
-            g.DrawArc(pen, cx - r, cy - r, r * 2f, r * 2f, -35f, 285f);
-            float tx = cx + r * 0.82f;
-            float ty = cy - r * 0.57f;
-            g.DrawLines(pen, new[] {
-                new PointF(tx - 3.6f, ty + 0.1f),
-                new PointF(tx + 0.2f, ty + 0.6f),
-                new PointF(tx + 0.4f, ty - 3.2f)
-            });
+    static void DrawRefreshIcon(Graphics g, float cx, float cy, float r, Color color, float spinDeg) {
+        GraphicsState st = g.Save();
+        try {
+            if (Math.Abs(spinDeg) > 0.01f) {
+                g.TranslateTransform(cx, cy);
+                g.RotateTransform(spinDeg);
+                g.TranslateTransform(-cx, -cy);
+            }
+            using (var pen = new Pen(color, 1.45f)) {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawArc(pen, cx - r, cy - r, r * 2f, r * 2f, -35f, 285f);
+                float tx = cx + r * 0.82f;
+                float ty = cy - r * 0.57f;
+                g.DrawLines(pen, new[] {
+                    new PointF(tx - 3.6f, ty + 0.1f),
+                    new PointF(tx + 0.2f, ty + 0.6f),
+                    new PointF(tx + 0.4f, ty - 3.2f)
+                });
+            }
+        } finally {
+            g.Restore(st);
         }
     }
 
@@ -424,7 +516,7 @@ static partial class Capsule {
         public override Color MenuItemSelected { get { return SurfaceHover; } }
         public override Color SeparatorDark { get { return Divider; } }
         public override Color SeparatorLight { get { return Surface; } }
-        public override Color CheckBackground { get { return CardBg; } }
+        public override Color CheckBackground { get { return CardTop; } }
         public override Color CheckSelectedBackground { get { return EdgeIdle; } }
     }
 
@@ -471,10 +563,11 @@ static partial class Capsule {
     }
 
     sealed class Widget : Form {
-        const int CompactW = 312;
-        const int HeaderH = 42;
-        const int ExpandedW = 356;
-        const int TokenH = 312;
+        internal const int CompactW = 344;
+        internal const int HeaderH = 46;
+        internal const int ExpandedW = 384;
+        internal const int ExpandedHeaderH = 48;
+        internal const int TokenH = 388;
         const int HitToggle = 1;
         const int HitTokenLink = 2;
         const int HitBack = 3;
@@ -490,6 +583,7 @@ static partial class Capsule {
         const int HitSendText = 23;
 
         readonly System.Windows.Forms.Timer pollTimer;
+        readonly System.Windows.Forms.Timer animTimer;
         readonly ContextMenuStrip menu;
         readonly Font menuFont;
         readonly ToolStripMenuItem toggleItem;
@@ -559,31 +653,44 @@ static partial class Capsule {
         bool hovered;
         int hotIdx = -1;
         float scale = 1f;
+        float animPhase;
+        bool previewMode;
         bool pointerDown;
         bool dragging;
         Point dragCursor;
         Point dragStart;
 
-        public Widget(EventWaitHandle wake) {
+        public Widget(EventWaitHandle wake) : this(wake, false) { }
+
+        internal Widget(EventWaitHandle wake, bool isPreview) {
             wakeEvent = wake;
+            previewMode = isPreview;
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
-            sourcePath = Path.Combine(exeDir, "source.conf");
-            journal = new Journal(Path.Combine(exeDir, "token-daily.tsv"));
-            prefsPath = Path.Combine(exeDir, "capsule-prefs.ini");
-            prefs = Prefs.Load(prefsPath);
+            if (isPreview) {
+                string tmpBase = Path.Combine(Path.GetTempPath(), "ac-preview-" + Guid.NewGuid().ToString("N"));
+                sourcePath = tmpBase + ".conf";
+                journal = new Journal(tmpBase + ".tsv");
+                prefsPath = tmpBase + ".ini";
+                prefs = new Prefs { TopMost = true, Tab = 1 };
+            } else {
+                sourcePath = Path.Combine(exeDir, "source.conf");
+                journal = new Journal(Path.Combine(exeDir, "token-daily.tsv"));
+                prefsPath = Path.Combine(exeDir, "capsule-prefs.ini");
+                prefs = Prefs.Load(prefsPath);
+            }
             tab = prefs.Tab;
 
             baseAppIcon = LoadBaseAppIcon();
             baseAppBitmap = baseAppIcon.ToBitmap();
 
-            Text = "AgentCapsule";
+            Text = BrandTitle;
             Icon = baseAppIcon;
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = prefs.TopMost;
-            BackColor = Surface;
+            BackColor = BgBottom;
             Cursor = Cursors.Hand;
             KeyPreview = true;
 
@@ -596,7 +703,7 @@ static partial class Capsule {
             replyFontScale = 1f;
             replyBox = new TextBox {
                 BorderStyle = BorderStyle.None,
-                BackColor = Surface,
+                BackColor = WellBg,
                 ForeColor = Ink,
                 Font = replyFont,
                 MaxLength = 500,
@@ -614,6 +721,8 @@ static partial class Capsule {
                     ActiveControl = null;
                 }
             };
+            replyBox.GotFocus += delegate { Invalidate(); };
+            replyBox.LostFocus += delegate { Invalidate(); };
             replyBox.HandleCreated += delegate { UpdateCueBanner(); };
             Controls.Add(replyBox);
 
@@ -632,7 +741,7 @@ static partial class Capsule {
                 ToggleExpanded();
             };
 
-            tokenItem = new ToolStripMenuItem("Token 记录");
+            tokenItem = new ToolStripMenuItem("Token 仪表盘");
             tokenItem.Click += delegate {
                 Show();
                 EnsureOnScreen();
@@ -660,6 +769,7 @@ static partial class Capsule {
                 TopMost = !TopMost;
                 SavePrefs();
                 UpdateTooltip();
+                ApplyDwmBorderColor(hovered);
                 Invalidate();
             };
 
@@ -667,10 +777,12 @@ static partial class Capsule {
             hideItem.Click += delegate {
                 if (Visible) {
                     Hide();
+                    SyncAnimTimer();
                 } else {
                     Show();
                     EnsureOnScreen();
                     BringToFront();
+                    SyncAnimTimer();
                 }
             };
 
@@ -679,6 +791,7 @@ static partial class Capsule {
                 Show();
                 ResetPosition();
                 SavePrefs();
+                SyncAnimTimer();
             };
 
             exitItem = new ToolStripMenuItem("退出挂件");
@@ -710,41 +823,59 @@ static partial class Capsule {
                 ShowAlways = true
             };
 
-            tray = new NotifyIcon {
-                Visible = true,
-                ContextMenuStrip = menu,
-                Text = SafeTrayText("AgentCapsule · 未配置 source.conf")
-            };
-            UpdateTrayIcon("offline");
-            tray.MouseClick += delegate(object sender, MouseEventArgs me) {
-                if (me.Button != MouseButtons.Left) return;
-                if (!Visible) {
+            if (!isPreview) {
+                tray = new NotifyIcon {
+                    Visible = true,
+                    ContextMenuStrip = menu,
+                    Text = SafeTrayText(BrandTitle + " · 未配置 source.conf")
+                };
+                UpdateTrayIcon("offline");
+                tray.MouseClick += delegate(object sender, MouseEventArgs me) {
+                    if (me.Button != MouseButtons.Left) return;
+                    if (!Visible) {
+                        Show();
+                        EnsureOnScreen();
+                        BringToFront();
+                        Activate();
+                        SyncAnimTimer();
+                    } else {
+                        ToggleExpanded();
+                        BringToFront();
+                    }
+                };
+                tray.MouseDoubleClick += delegate(object sender, MouseEventArgs me) {
+                    if (me.Button != MouseButtons.Left) return;
                     Show();
                     EnsureOnScreen();
+                    expanded = true;
+                    tokenView = true;
+                    ComputeLayout();
+                    ApplySize(true);
+                    LayoutControls();
                     BringToFront();
-                    Activate();
-                } else {
-                    ToggleExpanded();
-                    BringToFront();
-                }
-            };
-            tray.MouseDoubleClick += delegate(object sender, MouseEventArgs me) {
-                if (me.Button != MouseButtons.Left) return;
-                Show();
-                EnsureOnScreen();
-                expanded = true;
-                tokenView = true;
-                ComputeLayout();
-                ApplySize(true);
-                LayoutControls();
-                BringToFront();
-                Invalidate();
-            };
+                    SyncAnimTimer();
+                    Invalidate();
+                };
+            }
 
             pollTimer = new System.Windows.Forms.Timer { Interval = PollIntervalMs };
             pollTimer.Tick += delegate {
                 ExpireTransientUi();
                 Poll();
+            };
+
+            animTimer = new System.Windows.Forms.Timer { Interval = AnimIntervalMs };
+            animTimer.Tick += delegate {
+                if (IsDisposed || !NeedsAnimation()) {
+                    animTimer.Stop();
+                    return;
+                }
+                animPhase += 0.14f;
+                if (animPhase > 628.3185f) animPhase -= 628.3185f;
+                if (armedKey.Length > 0 && DateTime.UtcNow >= armedUntil) {
+                    armedKey = "";
+                }
+                Invalidate();
             };
 
             powerHandler = delegate(object sender, PowerModeChangedEventArgs pe) {
@@ -773,6 +904,7 @@ static partial class Capsule {
             };
 
             Shown += delegate {
+                if (previewMode) return;
                 ApplyDarkHint();
                 SystemEvents.PowerModeChanged += powerHandler;
                 SystemEvents.DisplaySettingsChanged += displayHandler;
@@ -784,8 +916,11 @@ static partial class Capsule {
             FormClosed += delegate {
                 stopEvent.Set();
                 pollTimer.Stop();
-                if (powerHandler != null) SystemEvents.PowerModeChanged -= powerHandler;
-                if (displayHandler != null) SystemEvents.DisplaySettingsChanged -= displayHandler;
+                animTimer.Stop();
+                if (!previewMode) {
+                    if (powerHandler != null) SystemEvents.PowerModeChanged -= powerHandler;
+                    if (displayHandler != null) SystemEvents.DisplaySettingsChanged -= displayHandler;
+                }
                 if (tray != null) {
                     tray.Visible = false;
                     tray.Dispose();
@@ -795,11 +930,36 @@ static partial class Capsule {
                 if (baseAppIcon != null) baseAppIcon.Dispose();
                 if (replyFont != null) replyFont.Dispose();
                 pollTimer.Dispose();
+                animTimer.Dispose();
                 tip.Dispose();
                 menu.Dispose();
                 menuFont.Dispose();
                 stopEvent.Dispose();
             };
+        }
+
+        bool NeedsAnimation() {
+            if (IsDisposed || !Visible) return false;
+            if (busy || sending) return true;
+            if (IsFlashing("AGY") || IsFlashing("Codex")) return true;
+            if (armedKey.Length > 0) return true;
+            if (current != null) {
+                if (current.Prompts.Count > 0) return true;
+                EventItem a = LatestEvent(current, "AGY");
+                if (a != null && (a.State == "working" || a.State == "pending")) return true;
+                EventItem c = LatestEvent(current, "Codex");
+                if (c != null && (c.State == "working" || c.State == "pending")) return true;
+            }
+            return false;
+        }
+
+        void SyncAnimTimer() {
+            if (previewMode || IsDisposed) return;
+            if (NeedsAnimation()) {
+                if (!animTimer.Enabled) animTimer.Start();
+            } else {
+                if (animTimer.Enabled) animTimer.Stop();
+            }
         }
 
         void UpdateCueBanner() {
@@ -824,6 +984,7 @@ static partial class Capsule {
                 armedKey = "";
                 dirty = true;
             }
+            SyncAnimTimer();
             if (dirty) Invalidate();
         }
 
@@ -835,6 +996,7 @@ static partial class Capsule {
         }
 
         void SavePrefs() {
+            if (previewMode) return;
             prefs.HasPos = true;
             prefs.X = Left;
             prefs.Y = Top;
@@ -862,6 +1024,16 @@ static partial class Capsule {
             DateTime until;
             if (!flashUntil.TryGetValue(tool, out until)) return false;
             return DateTime.UtcNow < until;
+        }
+
+        float FlashStrength(string tool) {
+            DateTime until;
+            if (!flashUntil.TryGetValue(tool, out until)) return 0f;
+            double rem = (until - DateTime.UtcNow).TotalSeconds;
+            if (rem <= 0.0) return 0f;
+            float ratio = (float)Math.Min(1.0, rem / FlashSeconds);
+            // Smooth cosine ease-out
+            return (float)(0.5 - 0.5 * Math.Cos(ratio * Math.PI));
         }
 
         void StartWakeListener() {
@@ -893,6 +1065,7 @@ static partial class Capsule {
             BringToFront();
             TopMost = prevTop;
             if (usage != null) usage.Key = "";
+            SyncAnimTimer();
             Poll();
             Invalidate();
         }
@@ -909,6 +1082,21 @@ static partial class Capsule {
         protected override void OnHandleCreated(EventArgs e) {
             base.OnHandleCreated(e);
             ApplyDarkHint();
+        }
+
+        Color ComputeAccentBorderColor(bool isHover) {
+            if (IsFlashing("AGY") || IsFlashing("Codex")) {
+                float fs = Math.Max(FlashStrength("AGY"), FlashStrength("Codex"));
+                return BlendColor(isHover ? EdgeHover : EdgeIdle, Color.FromArgb(180, Green), fs * 0.72f);
+            }
+            if (current != null && current.Prompts.Count > 0) {
+                return BlendColor(isHover ? EdgeHover : EdgeIdle, Gold, isHover ? 0.65f : 0.48f);
+            }
+            string agg = AggregateTrayState(current);
+            if (agg == "working") {
+                return BlendColor(isHover ? EdgeHover : EdgeIdle, Blue, isHover ? 0.55f : 0.36f);
+            }
+            return isHover ? EdgeHover : EdgeIdle;
         }
 
         void ApplyDarkHint() {
@@ -937,7 +1125,7 @@ static partial class Capsule {
         void ApplyDwmBorderColor(bool isHover) {
             if (!dwmRounded || !IsHandleCreated) return;
             try {
-                Color c = isHover ? EdgeHover : EdgeIdle;
+                Color c = ComputeAccentBorderColor(isHover);
                 int cr = ColorRef(c);
                 DwmSetWindowAttribute(Handle, 34, ref cr, sizeof(int));
             } catch (Exception) { }
@@ -951,6 +1139,10 @@ static partial class Capsule {
             get { return expanded ? ExpandedW : CompactW; }
         }
 
+        float CurrentHeaderH {
+            get { return expanded ? ExpandedHeaderH : HeaderH; }
+        }
+
         void ComputeLayout() {
             hits.Clear();
             promptLayouts.Clear();
@@ -959,27 +1151,28 @@ static partial class Capsule {
                 return;
             }
             float w = ExpandedW;
-            hits.Add(new HitRegion { Rect = new RectangleF(w - 82f, 9f, 24f, 24f), Kind = HitRefresh });
-            hits.Add(new HitRegion { Rect = new RectangleF(w - 55f, 9f, 24f, 24f), Kind = HitPin });
-            hits.Add(new HitRegion { Rect = new RectangleF(0f, 0f, w, HeaderH), Kind = HitToggle });
+            hits.Add(new HitRegion { Rect = new RectangleF(w - 102f, 11f, 26f, 26f), Kind = HitRefresh });
+            hits.Add(new HitRegion { Rect = new RectangleF(w - 71f, 11f, 26f, 26f), Kind = HitPin });
+            hits.Add(new HitRegion { Rect = new RectangleF(0f, 0f, w, ExpandedHeaderH), Kind = HitToggle });
 
             if (tokenView) {
-                hits.Add(new HitRegion { Rect = new RectangleF(12f, 48f, 96f, 24f), Kind = HitBack });
-                hits.Add(new HitRegion { Rect = new RectangleF(w - 102f, 48f, 90f, 24f), Kind = HitDaily });
+                hits.Add(new HitRegion { Rect = new RectangleF(14f, 56f, 94f, 26f), Kind = HitBack });
+                hits.Add(new HitRegion { Rect = new RectangleF(w - 108f, 56f, 94f, 26f), Kind = HitDaily });
                 if (!dailyView) {
-                    float tw = (w - 24f) / 3f;
-                    hits.Add(new HitRegion { Rect = new RectangleF(12f, 78f, tw, 24f), Kind = HitTab0 });
-                    hits.Add(new HitRegion { Rect = new RectangleF(12f + tw, 78f, tw, 24f), Kind = HitTab1 });
-                    hits.Add(new HitRegion { Rect = new RectangleF(12f + tw * 2f, 78f, tw, 24f), Kind = HitTab2 });
+                    float tw = (w - 28f) / 3f;
+                    hits.Add(new HitRegion { Rect = new RectangleF(14f, 90f, tw, 28f), Kind = HitTab0 });
+                    hits.Add(new HitRegion { Rect = new RectangleF(14f + tw, 90f, tw, 28f), Kind = HitTab1 });
+                    hits.Add(new HitRegion { Rect = new RectangleF(14f + tw * 2f, 90f, tw, 28f), Kind = HitTab2 });
                 }
                 layoutHeight = TokenH;
                 return;
             }
 
-            hits.Add(new HitRegion { Rect = new RectangleF(12f, 50f, w - 24f, 28f), Kind = HitSelectTool, Tool = "AGY" });
-            hits.Add(new HitRegion { Rect = new RectangleF(12f, 82f, w - 24f, 28f), Kind = HitSelectTool, Tool = "Codex" });
+            // Two 46px structured agent cards
+            hits.Add(new HitRegion { Rect = new RectangleF(14f, 58f, w - 28f, 46f), Kind = HitSelectTool, Tool = "AGY" });
+            hits.Add(new HitRegion { Rect = new RectangleF(14f, 110f, w - 28f, 46f), Kind = HitSelectTool, Tool = "Codex" });
 
-            float y = 116f;
+            float y = 164f;
             bool hasPrompts = false;
             if (current != null && current.Prompts.Count > 0) {
                 string[] tools = new[] { "AGY", "Codex" };
@@ -987,52 +1180,55 @@ static partial class Capsule {
                     PromptInfo pr;
                     if (!current.Prompts.TryGetValue(tools[t], out pr) || pr.Options.Count == 0) continue;
                     hasPrompts = true;
-                    float cardH = 32f + pr.Options.Count * 28f + Math.Max(0, pr.Options.Count - 1) * 4f + 8f;
+                    float cardH = 36f + pr.Options.Count * 30f + Math.Max(0, pr.Options.Count - 1) * 5f + 10f;
                     var pl = new PromptLayout {
                         Prompt = pr,
-                        CardRect = new RectangleF(12f, y, w - 24f, cardH),
-                        CancelRect = new RectangleF(w - 54f, y + 7f, 36f, 18f)
+                        CardRect = new RectangleF(14f, y, w - 28f, cardH),
+                        CancelRect = new RectangleF(w - 60f, y + 8f, 38f, 20f)
                     };
                     hits.Add(new HitRegion { Rect = pl.CancelRect, Kind = HitCancelPrompt, Tool = pr.Tool, Hash = pr.Hash });
-                    float oy = y + 32f;
+                    float oy = y + 36f;
                     for (int i = 0; i < pr.Options.Count; i++) {
-                        var rc = new RectangleF(20f, oy, w - 40f, 28f);
+                        var rc = new RectangleF(22f, oy, w - 44f, 30f);
                         pl.OptionRects.Add(rc);
                         hits.Add(new HitRegion { Rect = rc, Kind = HitChoiceOption, Tool = pr.Tool, Hash = pr.Hash, Index = i });
-                        oy += 32f;
+                        oy += 35f;
                     }
                     promptLayouts.Add(pl);
                     y += cardH + 8f;
                 }
             }
 
-            replyCardRect = new RectangleF(12f, y, w - 24f, 68f);
-            hits.Add(new HitRegion { Rect = new RectangleF(20f, y + 6f, 48f, 20f), Kind = HitSelectTool, Tool = "AGY" });
-            hits.Add(new HitRegion { Rect = new RectangleF(72f, y + 6f, 56f, 20f), Kind = HitSelectTool, Tool = "Codex" });
-            replyInputFrame = new RectangleF(20f, y + 30f, w - 92f, 30f);
-            replyBoxRect = new RectangleF(27f, y + 37f, w - 106f, 18f);
-            sendBtnRect = new RectangleF(w - 66f, y + 30f, 46f, 30f);
+            // Inline reply bar (74px)
+            replyCardRect = new RectangleF(14f, y, w - 28f, 74f);
+            hits.Add(new HitRegion { Rect = new RectangleF(22f, y + 7f, 58f, 22f), Kind = HitSelectTool, Tool = "AGY" });
+            hits.Add(new HitRegion { Rect = new RectangleF(85f, y + 7f, 66f, 22f), Kind = HitSelectTool, Tool = "Codex" });
+            replyInputFrame = new RectangleF(22f, y + 34f, w - 108f, 32f);
+            replyBoxRect = new RectangleF(31f, y + 41f, w - 126f, 18f);
+            sendBtnRect = new RectangleF(w - 80f, y + 34f, 58f, 32f);
             hits.Add(new HitRegion { Rect = sendBtnRect, Kind = HitSendText });
-            y += 68f + 8f;
+            y += 74f + 10f;
 
-            eventsDividerYBox = new RectangleF(12f, y + 0.5f, w - 24f, 1f);
-            y += 4f;
+            // Recent session events
+            eventsDividerYBox = new RectangleF(14f, y + 0.5f, w - 28f, 1f);
+            y += 6f;
             eventsHeaderY = y;
-            y += 24f;
+            y += 22f;
             eventsStartY = y;
-            int maxRows = hasPrompts ? 4 : 6;
+            int maxRows = hasPrompts ? 3 : 5;
             int evCount = current == null ? 0 : current.Events.Count;
             visibleEventRows = Math.Min(evCount, maxRows);
             int rows = Math.Max(1, visibleEventRows);
             y += rows * 26f;
 
-            tokenBarRect = new RectangleF(12f, y + 8f, w - 24f, 44f);
+            // Bottom Token telemetry card (54px)
+            tokenBarRect = new RectangleF(14f, y + 10f, w - 28f, 54f);
             hits.Add(new HitRegion { Rect = tokenBarRect, Kind = HitTokenLink });
-            layoutHeight = (int)Math.Ceiling(y + 8f + 44f + 10f);
+            layoutHeight = (int)Math.Ceiling(y + 10f + 54f + 12f);
         }
 
         void LayoutControls() {
-            if (replyBox == null) return;
+            if (replyBox == null || previewMode) return;
             bool showBox = expanded && !tokenView;
             if (showBox) {
                 if (Math.Abs(scale - replyFontScale) > 0.01f) {
@@ -1247,6 +1443,7 @@ static partial class Capsule {
                 TopMost = !TopMost;
                 SavePrefs();
                 UpdateTooltip();
+                ApplyDwmBorderColor(hovered);
                 Invalidate();
             } else if (h.Kind == HitTokenLink) {
                 tokenView = true;
@@ -1298,6 +1495,7 @@ static partial class Capsule {
                 armedKey = key;
                 armedUntil = DateTime.UtcNow.AddSeconds(5);
                 SetFeedback("再次点击确认：" + opt.Label, Gold, 5.0);
+                SyncAnimTimer();
                 return;
             }
             armedKey = "";
@@ -1331,6 +1529,7 @@ static partial class Capsule {
             Source activeSource = source;
             sending = true;
             SetFeedback("发送中…", Blue, 0);
+            SyncAnimTimer();
             var clock = Stopwatch.StartNew();
             bool ok = false;
             string msg = "发送失败";
@@ -1349,6 +1548,7 @@ static partial class Capsule {
             armedKey = "";
             SetFeedback(msg, ok ? Green : Red, 4.0);
             if (ok && clearInputOnOk && replyBox != null) replyBox.Text = "";
+            SyncAnimTimer();
             await Task.Delay(250);
             if (!IsDisposed) Poll();
         }
@@ -1401,6 +1601,7 @@ static partial class Capsule {
             transitionsInitialized = false;
             armedKey = "";
             UpdateCueBanner();
+            SyncAnimTimer();
         }
 
         async void Poll() {
@@ -1415,7 +1616,9 @@ static partial class Capsule {
                     ApplySize(true);
                     LayoutControls();
                 }
+                ApplyDwmBorderColor(hovered);
                 UpdateTooltip();
+                SyncAnimTimer();
                 Invalidate();
                 return;
             }
@@ -1425,6 +1628,7 @@ static partial class Capsule {
             }
 
             busy = true;
+            SyncAnimTimer();
             var clock = Stopwatch.StartNew();
             Source activeSource = source;
             Usage prevUsage = usage;
@@ -1453,7 +1657,7 @@ static partial class Capsule {
                     }
                     connection = clock.ElapsedMilliseconds > SlowMs ? "WSL 更新较慢" : "WSL 已监控";
                     for (int i = 0; i < alerts.Count; i++) {
-                        flashUntil[alerts[i].Tool] = DateTime.UtcNow.AddSeconds(6);
+                        flashUntil[alerts[i].Tool] = DateTime.UtcNow.AddSeconds(FlashSeconds);
                     }
                 }
             } catch (Exception) {
@@ -1469,7 +1673,9 @@ static partial class Capsule {
                 ApplySize(true);
                 LayoutControls();
             }
+            ApplyDwmBorderColor(hovered);
             UpdateTooltip();
+            SyncAnimTimer();
             Invalidate();
         }
 
@@ -1480,7 +1686,7 @@ static partial class Capsule {
             EventItem ev = LatestEvent(current, tool);
             if (ev != null) return ShortStates[ev.State];
             bool open = current.Panes.ContainsKey(tool) && current.Panes[tool];
-            return open ? "空闲" : "未开";
+            return open ? "空闲" : "按需";
         }
 
         Color CompactStatusColor(string tool) {
@@ -1496,7 +1702,7 @@ static partial class Capsule {
             if (source == null) return tool + "：请先配置 source.conf";
             if (current == null) return tool + "：等待 WSL 连接";
             bool open = current.Panes.ContainsKey(tool) && current.Panes[tool];
-            string panel = open ? "面板已打开" : "面板未打开";
+            string panel = open ? "面板已打开" : "按需待启动";
             PromptInfo pr;
             if (current.Prompts.TryGetValue(tool, out pr)) {
                 return tool + "：" + panel + " · 待选择 (" + pr.Options.Count + " 项)";
@@ -1516,14 +1722,14 @@ static partial class Capsule {
                         + ToolTipLine("Codex") + tokLine
                         + "\n左键展开 · 拖动吸附 · 右键菜单";
             if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);
-            AccessibleName = "AgentCapsule，" + connection + "，" + ToolTipLine("AGY") + "，" + ToolTipLine("Codex");
+            AccessibleName = BrandTitle + "，" + connection + "，" + ToolTipLine("AGY") + "，" + ToolTipLine("Codex");
 
             if (tray != null) {
                 UpdateTrayIcon(AggregateTrayState(current));
                 string shortTok = (usage != null && !usage.HubError) ? (" · 今日 " + ShortNum(usage.Days[0].Total)) : "";
                 string traySummary = source == null
-                    ? "AgentCapsule · 未配置 source.conf"
-                    : ("AgentCapsule · AGY " + CompactStatusText("AGY") + " / Codex " + CompactStatusText("Codex") + shortTok);
+                    ? (BrandTitle + " · 未配置 source.conf")
+                    : (BrandTitle + " · AGY " + CompactStatusText("AGY") + " / Codex " + CompactStatusText("Codex") + shortTok);
                 tray.Text = SafeTrayText(traySummary);
             }
         }
@@ -1554,143 +1760,285 @@ static partial class Capsule {
         protected override void OnPaint(PaintEventArgs e) {
             Graphics g = e.Graphics;
             g.ScaleTransform(scale, scale);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
             float w = ClientSize.Width / scale;
             float h = ClientSize.Height / scale;
-            Color bg = (!expanded && hovered) ? SurfaceHover : Surface;
-            if (dwmRounded) {
-                using (var b = new SolidBrush(bg)) g.FillRectangle(b, 0f, 0f, w, h);
+            PaintSurface(g, w, h, dwmRounded, false);
+        }
+
+        internal void PaintSurface(Graphics g, float w, float h, bool flatOuter, bool drawPlaceholderText) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float radius = expanded ? 14f : (h / 2f);
+            Color topBg = (!expanded && hovered) ? Color.FromArgb(30, 36, 54) : BgTop;
+            Color botBg = (!expanded && hovered) ? Color.FromArgb(18, 22, 34) : BgBottom;
+
+            if (flatOuter) {
+                using (var bg = new LinearGradientBrush(new RectangleF(0f, 0f, w, Math.Max(1f, h)), topBg, botBg, LinearGradientMode.Vertical)) {
+                    g.FillRectangle(bg, 0f, 0f, w, h);
+                }
+                using (var pen = new Pen(InnerHighlight, 1f)) {
+                    g.DrawLine(pen, 10f, 0.8f, w - 10f, 0.8f);
+                }
             } else {
-                float radius = expanded ? 14f : (h / 2f);
-                Color bd = hovered ? EdgeHover : EdgeIdle;
-                FillRound(g, 0.5f, 0.5f, w - 1f, h - 1f, radius, bg, bd);
+                Color bd = ComputeAccentBorderColor(hovered);
+                FillGradientRound(g, 0.5f, 0.5f, w - 1f, h - 1f, radius, topBg, botBg, bd, true);
             }
 
             if (!expanded) {
-                DrawCompact(g, w);
+                DrawCompact(g, w, h);
             } else {
                 DrawExpandedHeader(g, w);
-                using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 12f, HeaderH + 0.5f, w - 12f, HeaderH + 0.5f);
                 if (tokenView) DrawTokenBody(g, w);
-                else DrawStatusBody(g, w);
+                else DrawStatusBody(g, w, drawPlaceholderText);
             }
         }
 
-        void DrawCompact(Graphics g, float w) {
-            float cy = HeaderH / 2f;
-            DrawBrandLogo(g, 10f, cy - 9f, 18f);
-            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 34f, 13f, 34f, HeaderH - 13f);
+        void DrawCompact(Graphics g, float w, float h) {
+            float cy = h / 2f;
 
-            bool agyOpen = current != null && current.Panes.ContainsKey("AGY") && current.Panes["AGY"];
+            // Soft state-responsive ambient glows clipped softly inside pill
             bool agyPrompt = current != null && current.Prompts.ContainsKey("AGY");
-            EventItem agyEv = LatestEvent(current, "AGY");
-            DrawStatusGlyph(g, 46f, cy, 6.2f, agyPrompt ? "pending" : (agyEv != null ? agyEv.State : null), agyOpen, current != null);
-            DrawText(g, "AGY", new RectangleF(57f, 0f, 32f, HeaderH), 12f, Purple, "Segoe UI Semibold", false, false, false);
-            DrawText(g, CompactStatusText("AGY"), new RectangleF(89f, 0f, 52f, HeaderH), 12f, CompactStatusColor("AGY"), true, false);
-
-            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 148f, 12f, 148f, HeaderH - 12f);
-
-            bool cdxOpen = current != null && current.Panes.ContainsKey("Codex") && current.Panes["Codex"];
             bool cdxPrompt = current != null && current.Prompts.ContainsKey("Codex");
+            EventItem agyEv = LatestEvent(current, "AGY");
             EventItem cdxEv = LatestEvent(current, "Codex");
-            DrawStatusGlyph(g, 161f, cy, 6.2f, cdxPrompt ? "pending" : (cdxEv != null ? cdxEv.State : null), cdxOpen, current != null);
-            DrawText(g, "Codex", new RectangleF(172f, 0f, 44f, HeaderH), 12f, Blue, "Segoe UI Semibold", false, false, false);
-            DrawText(g, CompactStatusText("Codex"), new RectangleF(216f, 0f, 56f, HeaderH), 12f, CompactStatusColor("Codex"), true, false);
+            string agyState = agyPrompt ? "pending" : (agyEv != null ? agyEv.State : null);
+            string cdxState = cdxPrompt ? "pending" : (cdxEv != null ? cdxEv.State : null);
+            if (agyState != null) DrawAmbientGlow(g, 105f, cy, 62f, 22f, Color.FromArgb(26, StateColor(agyState)));
+            if (cdxState != null) DrawAmbientGlow(g, 240f, cy, 64f, 22f, Color.FromArgb(26, StateColor(cdxState)));
 
+            // Brand emblem with subtle glow
+            DrawAmbientGlow(g, 22f, cy, 18f, 18f, Color.FromArgb(30, PurpleDeep));
+            DrawBrandLogo(g, 10f, cy - 12f, 24f);
+
+            // AGY micro-pill
+            DrawCompactAgentPill(g, 42f, 8f, 126f, 30f, "AGY", Purple, agyState,
+                current != null && current.Panes.ContainsKey("AGY") && current.Panes["AGY"]);
+
+            // Codex micro-pill
+            DrawCompactAgentPill(g, 174f, 8f, 132f, 30f, "Codex", Blue, cdxState,
+                current != null && current.Panes.ContainsKey("Codex") && current.Panes["Codex"]);
+
+            // Expand chevron button
+            if (hovered) FillRound(g, w - 32f, 11f, 24f, 24f, 7f, SurfaceHover, Color.FromArgb(70, EdgeHover));
             DrawChevron(g, w - 20f, cy, false, hovered ? Ink : Secondary);
         }
 
-        void DrawExpandedHeader(Graphics g, float w) {
-            float cy = HeaderH / 2f;
-            DrawBrandLogo(g, 12f, cy - 9f, 18f);
+        void DrawCompactAgentPill(Graphics g, float x, float y, float w, float h, string tool, Color tint, string state, bool open) {
+            float cy = y + h / 2f;
+            float fs = FlashStrength(tool);
+            Color baseBg = WellBg;
+            Color edge = Color.FromArgb(38, 45, 64);
+            if (state == "pending") {
+                baseBg = Color.FromArgb(36, 30, 22);
+                edge = Color.FromArgb(115, Gold);
+            } else if (state == "working") {
+                baseBg = Color.FromArgb(18, 28, 44);
+                edge = Color.FromArgb(95, Blue);
+            } else if (fs > 0.01f) {
+                baseBg = BlendColor(WellBg, Color.FromArgb(18, 42, 34), fs);
+                edge = BlendColor(edge, Color.FromArgb(145, Green), fs);
+            } else if (state == "error" || state == "interrupted") {
+                edge = Color.FromArgb(100, Red);
+            }
+            FillRound(g, x, y, w, h, h / 2f, baseBg, edge);
 
-            bool agyOpen = current != null && current.Panes.ContainsKey("AGY") && current.Panes["AGY"];
-            bool agyPrompt = current != null && current.Prompts.ContainsKey("AGY");
-            EventItem agyEv = LatestEvent(current, "AGY");
-            DrawStatusGlyph(g, 44f, cy, 5.6f, agyPrompt ? "pending" : (agyEv != null ? agyEv.State : null), agyOpen, current != null);
-            DrawText(g, "AGY", new RectangleF(54f, 0f, 34f, HeaderH), 12f, Purple, "Segoe UI Semibold", false, false, false);
+            DrawStatusGlyph(g, x + 13f, cy, 5.4f, state, open, current != null, animPhase);
+            DrawText(g, tool, new RectangleF(x + 23f, y, tool == "AGY" ? 31f : 42f, h), 11.5f, tint, "Segoe UI Semibold", true, false, false);
 
-            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 91f, 13f, 91f, HeaderH - 13f);
-
-            bool cdxOpen = current != null && current.Panes.ContainsKey("Codex") && current.Panes["Codex"];
-            bool cdxPrompt = current != null && current.Prompts.ContainsKey("Codex");
-            EventItem cdxEv = LatestEvent(current, "Codex");
-            DrawStatusGlyph(g, 103f, cy, 5.6f, cdxPrompt ? "pending" : (cdxEv != null ? cdxEv.State : null), cdxOpen, current != null);
-            DrawText(g, "Codex", new RectangleF(113f, 0f, 42f, HeaderH), 12f, Blue, "Segoe UI Semibold", false, false, false);
-
-            Color connColor = current != null ? Green : Gold;
-            DrawText(g, connection, new RectangleF(154f, 0f, 114f, HeaderH), 11f, connColor, false, true);
-
-            if (IsHotKind(HitRefresh)) FillRound(g, w - 82f, 9f, 24f, 24f, 6f, CardHover, Color.Empty);
-            DrawRefreshIcon(g, w - 70f, cy, 5.4f, IsHotKind(HitRefresh) ? Ink : (busy ? Blue : Secondary));
-
-            if (IsHotKind(HitPin)) FillRound(g, w - 55f, 9f, 24f, 24f, 6f, CardHover, Color.Empty);
-            DrawPinIcon(g, w - 43f, cy, 5.8f, TopMost, TopMost ? Green : (IsHotKind(HitPin) ? Ink : Subtle));
-
-            DrawChevron(g, w - 17f, cy, true, (hovered && IsHotKind(HitToggle)) ? Ink : Secondary);
+            string stText = CompactStatusText(tool);
+            Color stColor = CompactStatusColor(tool);
+            float badgeW = stText.Length >= 3 ? 46f : 38f;
+            float badgeX = x + w - badgeW - 5f;
+            Color badgeBg = (state == "working" || state == "pending" || state == "reply" || state == "error" || state == "interrupted")
+                ? Color.FromArgb(32, stColor)
+                : Color.Transparent;
+            DrawPill(g, badgeX, cy - 9.5f, badgeW, 19f, stText, stColor, badgeBg, Color.Empty, "Microsoft YaHei UI", 10.5f, true);
         }
 
-        void DrawStatusBody(Graphics g, float w) {
-            DrawSummaryCard(g, 12f, 50f, w - 24f, 28f, "AGY", Purple);
-            DrawSummaryCard(g, 12f, 82f, w - 24f, 28f, "Codex", Blue);
+        void DrawExpandedHeader(Graphics g, float w) {
+            float hh = ExpandedHeaderH;
+            float cy = hh / 2f;
+
+            using (var hb = new LinearGradientBrush(new RectangleF(0f, 0f, w, hh), HeaderTop, HeaderBottom, LinearGradientMode.Vertical)) {
+                g.FillRectangle(hb, 0f, 0f, w, hh);
+            }
+            DrawAmbientGlow(g, 28f, cy, 34f, 22f, Color.FromArgb(36, PurpleDeep));
+            DrawAmbientGlow(g, w - 58f, cy, 42f, 22f, Color.FromArgb(18, BlueDeep));
+
+            DrawBrandLogo(g, 14f, cy - 12f, 24f);
+            DrawText(g, BrandTitle, new RectangleF(45f, 0f, 98f, hh), 12.8f, Ink, "Segoe UI Semibold", true, false, false);
+
+            // Connection status pill
+            Color connColor = source == null ? Subtle : (current != null ? Green : Gold);
+            string connLabel = connection;
+            if (connLabel == "未配置 source.conf") connLabel = "未配置";
+            else if (connLabel == "等待 WSL 启动") connLabel = "等待 WSL";
+            float pillW = 92f;
+            float pillX = w - 102f - 7f - pillW;
+            FillRound(g, pillX, cy - 11f, pillW, 22f, 11f, Color.FromArgb(24, connColor), Color.FromArgb(72, connColor));
+            using (var dotB = new SolidBrush(connColor)) {
+                g.FillEllipse(dotB, pillX + 9f, cy - 3f, 6f, 6f);
+            }
+            DrawText(g, connLabel, new RectangleF(pillX + 19f, cy - 11f, pillW - 25f, 22f), 10.5f, connColor, "Microsoft YaHei UI", true, false, true);
+
+            // Refresh button
+            bool hotRef = IsHotKind(HitRefresh);
+            FillRound(g, w - 102f, 11f, 26f, 26f, 7f, hotRef ? SurfaceHover : Color.FromArgb(20, 255, 255, 255), hotRef ? EdgeHover : Color.Empty);
+            float spinDeg = busy ? ((animPhase * 90f) % 360f) : 0f;
+            DrawRefreshIcon(g, w - 89f, cy, 5.5f, hotRef ? Ink : (busy ? Blue : Secondary), spinDeg);
+
+            // Pin button
+            bool hotPin = IsHotKind(HitPin);
+            Color pinBg = TopMost ? Color.FromArgb(30, Green) : (hotPin ? SurfaceHover : Color.FromArgb(20, 255, 255, 255));
+            Color pinBd = TopMost ? Color.FromArgb(88, Green) : (hotPin ? EdgeHover : Color.Empty);
+            FillRound(g, w - 71f, 11f, 26f, 26f, 7f, pinBg, pinBd);
+            DrawPinIcon(g, w - 58f, cy, 5.8f, TopMost, TopMost ? Green : (hotPin ? Ink : Subtle));
+
+            // Collapse chevron
+            bool hotCol = hovered && IsHotKind(HitToggle);
+            FillRound(g, w - 40f, 11f, 26f, 26f, 7f, hotCol ? SurfaceHover : Color.Empty, hotCol ? EdgeHover : Color.Empty);
+            DrawChevron(g, w - 27f, cy, true, hotCol ? Ink : Secondary);
+
+            // Luminous bottom divider
+            using (var lp = new LinearGradientBrush(
+                new PointF(0f, hh), new PointF(w, hh),
+                Color.FromArgb(0, Divider), Color.FromArgb(0, Divider))) {
+                var cb = new ColorBlend(3);
+                cb.Colors = new[] { Color.FromArgb(0, Purple), Color.FromArgb(115, EdgeHover), Color.FromArgb(0, Blue) };
+                cb.Positions = new[] { 0f, 0.5f, 1f };
+                lp.InterpolationColors = cb;
+                using (var p = new Pen(lp, 1f)) g.DrawLine(p, 12f, hh - 0.5f, w - 12f, hh - 0.5f);
+            }
+        }
+
+        void DrawStatusBody(Graphics g, float w, bool drawPlaceholderText) {
+            DrawAgentCard(g, 14f, 58f, w - 28f, 46f, "AGY", Purple, PurpleDeep);
+            DrawAgentCard(g, 14f, 110f, w - 28f, 46f, "Codex", Blue, BlueDeep);
 
             for (int i = 0; i < promptLayouts.Count; i++) {
                 DrawPromptCard(g, promptLayouts[i]);
             }
 
-            DrawReplyBar(g, w);
+            DrawReplyBar(g, w, drawPlaceholderText);
 
             using (var p = new Pen(Divider, 1f)) g.DrawLine(p, eventsDividerYBox.X, eventsDividerYBox.Y, eventsDividerYBox.Right, eventsDividerYBox.Y);
-            DrawText(g, "最近会话状态", new RectangleF(14f, eventsHeaderY, 150f, 22f), 11.5f, Secondary, true, false);
-            if (visibleEventRows > 0) DrawText(g, "本地时间", new RectangleF(w - 84f, eventsHeaderY, 70f, 22f), 11f, Subtle, false, true);
+            DrawText(g, "最近会话状态", new RectangleF(16f, eventsHeaderY, 150f, 20f), 11f, Secondary, true, false);
+            if (visibleEventRows > 0) DrawText(g, "本地时间", new RectangleF(w - 86f, eventsHeaderY, 70f, 20f), 10.5f, Subtle, false, true);
 
             if (visibleEventRows == 0) {
                 string msg = source == null ? "请复制 source.conf.example 为 source.conf" : (current == null ? "正在等待 WSL 连接…" : "暂无会话状态记录");
-                DrawText(g, msg, new RectangleF(14f, eventsStartY, w - 28f, 26f), 12f, Secondary, false, false);
+                DrawText(g, msg, new RectangleF(16f, eventsStartY, w - 32f, 26f), 11.5f, Subtle, false, false);
             } else {
                 for (int i = 0; i < visibleEventRows; i++) {
-                    DrawEventRow(g, 14f, eventsStartY + i * 26f, w - 28f, 26f, current.Events[i]);
+                    DrawEventRow(g, 14f, eventsStartY + i * 26f, w - 28f, 26f, current.Events[i], (i % 2) == 1);
                 }
             }
 
-            Color barFill = IsHotKind(HitTokenLink) ? CardHover : CardBg;
-            Color barEdge = IsHotKind(HitTokenLink) ? EdgeHover : Divider;
-            FillRound(g, tokenBarRect.X, tokenBarRect.Y, tokenBarRect.Width, tokenBarRect.Height, 8f, barFill, barEdge);
-            DrawTokenBarsIcon(g, tokenBarRect.X + 9f, tokenBarRect.Y + 10f, 24f);
+            DrawTokenSummaryCard(g);
+        }
 
-            string tokTitle = "Token 统计";
-            string tokSub = source == null ? "配置 source.conf 后同步" : "等待同步";
-            if (usage != null && !usage.HubError) {
-                tokTitle = "今日 " + ShortNum(usage.Days[0].Total) + "  ·  累计 " + ShortNum(usage.Days[7].Total);
-                tokSub = "AGY " + ShortNum(usage.Days[7].A) + " / Codex " + ShortNum(usage.Days[7].C);
-            } else if (usage != null && usage.HubError) {
-                tokSub = "账本暂不可读，将自动重试";
+        void DrawAgentCard(Graphics g, float x, float y, float w, float h, string tool, Color tint, Color tintDeep) {
+            float fs = FlashStrength(tool);
+            bool hasPrompt = current != null && current.Prompts.ContainsKey(tool);
+            bool selected = (replyTool == tool);
+            bool hot = IsHotRegion(HitSelectTool, tool, 0);
+            bool open = current != null && current.Panes.ContainsKey(tool) && current.Panes[tool];
+            PromptInfo pr = null;
+            if (current != null) current.Prompts.TryGetValue(tool, out pr);
+            EventItem ev = LatestEvent(current, tool);
+            string effState = pr != null ? "pending" : (ev != null ? ev.State : null);
+
+            Color topC = hot ? CardHoverTop : CardTop;
+            Color botC = hot ? CardHoverBot : CardBottom;
+            Color bd = selected ? Color.FromArgb(115, tint) : (hot ? EdgeHover : Divider);
+            if (hasPrompt) {
+                topC = Color.FromArgb(40, 35, 29);
+                bd = Color.FromArgb(150, Gold);
+            } else if (fs > 0.01f) {
+                topC = BlendColor(topC, Color.FromArgb(26, 48, 42), fs);
+                bd = BlendColor(bd, Color.FromArgb(170, Green), fs);
             }
-            DrawText(g, tokTitle, new RectangleF(tokenBarRect.X + 41f, tokenBarRect.Y + 4f, tokenBarRect.Width - 102f, 18f), 12f, Ink, true, false);
-            DrawText(g, tokSub, new RectangleF(tokenBarRect.X + 41f, tokenBarRect.Y + 23f, tokenBarRect.Width - 102f, 16f), 10.5f, Secondary, false, false);
-            DrawText(g, "明细 →", new RectangleF(tokenBarRect.Right - 66f, tokenBarRect.Y, 56f, 44f), 11.5f, Blue, true, true);
+            FillGradientRound(g, x, y, w, h, 10f, topC, botC, bd, true);
+
+            // Subtle left glow when active or flashing
+            if (effState == "working" || effState == "pending" || fs > 0.01f) {
+                Color glowC = fs > 0.01f ? Green : StateColor(effState);
+                DrawAmbientGlow(g, x + 28f, y + h / 2f, 44f, 22f, Color.FromArgb(24, glowC));
+            }
+
+            // Left 3.5px rounded accent bar
+            Color barColor = hasPrompt ? Gold : (fs > 0.01f ? Green : (open ? tint : OffDot));
+            FillRound(g, x + 4.5f, y + 9f, 3.5f, h - 18f, 1.8f, barColor, Color.Empty);
+
+            // 26x26 tinted squircle tool badge
+            FillGradientRound(g, x + 13f, y + 10f, 26f, 26f, 7f, Color.FromArgb(46, tint), Color.FromArgb(22, tintDeep), Color.FromArgb(72, tint), false);
+            if (tool == "AGY") DrawAgyIcon(g, x + 26f, y + 23f, 6.2f, tint);
+            else DrawCodexIcon(g, x + 26f, y + 23f, 5.8f, tint);
+
+            // Row 1: tool name + panel pill + right status pill
+            DrawText(g, tool, new RectangleF(x + 47f, y + 5f, 46f, 20f), 12.5f, Ink, "Segoe UI Semibold", true, false, false);
+            string pTag = current == null ? "未知" : (open ? "运行中" : "按需");
+            Color pTagFg = open ? Green : Subtle;
+            Color pTagBg = open ? Color.FromArgb(24, Green) : Color.FromArgb(24, Subtle);
+            DrawPill(g, x + (tool == "AGY" ? 84f : 96f), y + 7f, 42f, 16f, pTag, pTagFg, pTagBg, Color.Empty, "Microsoft YaHei UI", 9.5f, false);
+
+            // Right status pill
+            float spW = 108f;
+            float spX = x + w - spW - 9f;
+            string spText;
+            Color spColor;
+            if (pr != null) {
+                spText = "待选择 (" + pr.Options.Count + "项)";
+                spColor = Gold;
+            } else if (ev != null) {
+                spText = ShortStates[ev.State];
+                spColor = StateColor(ev.State);
+            } else {
+                spText = current == null ? "离线" : (open ? "空闲" : "未启动");
+                spColor = Subtle;
+            }
+            FillRound(g, spX, y + 6f, spW, 20f, 10f, Color.FromArgb(28, spColor), Color.FromArgb(70, spColor));
+            DrawStatusGlyph(g, spX + 12f, y + 16f, 4.9f, effState, open, current != null, animPhase);
+            DrawText(g, spText, new RectangleF(spX + 21f, y + 6f, spW - 27f, 20f), 10.5f, spColor, "Microsoft YaHei UI", true, false, true);
+
+            // Row 2: latest session meta + reply target badge
+            string meta;
+            if (current == null) meta = "等待 WSL 连接";
+            else if (ev != null) meta = "#" + ev.Id + " · " + LocalTime(ev.Epoch).ToString("HH:mm") + " · " + States[ev.State];
+            else meta = open ? "暂无会话状态记录" : "在 WSL 按 Enter 按需启动";
+            DrawText(g, meta, new RectangleF(x + 47f, y + 25f, w - 122f, 16f), 10.2f, Secondary, "Microsoft YaHei UI", false, false, false);
+
+            if (selected) {
+                DrawPill(g, x + w - 63f, y + 27f, 54f, 14f, "回复目标", tint, Color.FromArgb(26, tint), Color.FromArgb(70, tint), "Microsoft YaHei UI", 9.0f, true);
+            }
         }
 
         void DrawPromptCard(Graphics g, PromptLayout pl) {
             PromptInfo pr = pl.Prompt;
             Color accent = pr.Risky ? Red : Gold;
             Color tint = pr.Tool == "AGY" ? Purple : Blue;
-            FillRound(g, pl.CardRect.X, pl.CardRect.Y, pl.CardRect.Width, pl.CardRect.Height, 8f, CardBg, Color.FromArgb(145, accent));
+            Color topC = pr.Risky ? Color.FromArgb(46, 26, 33) : Color.FromArgb(42, 35, 24);
+            Color botC = Color.FromArgb(25, 29, 42);
+            FillGradientRound(g, pl.CardRect.X, pl.CardRect.Y, pl.CardRect.Width, pl.CardRect.Height, 10f, topC, botC, Color.FromArgb(165, accent), true);
 
-            float cy = pl.CardRect.Y + 16f;
-            if (pr.Tool == "AGY") DrawAgyIcon(g, pl.CardRect.X + 14f, cy, 4.4f, tint);
-            else DrawCodexIcon(g, pl.CardRect.X + 14f, cy, 4.2f, tint);
+            float cy = pl.CardRect.Y + 18f;
+            if (pr.Tool == "AGY") DrawAgyIcon(g, pl.CardRect.X + 16f, cy, 4.8f, tint);
+            else DrawCodexIcon(g, pl.CardRect.X + 16f, cy, 4.5f, tint);
 
-            string titlePrefix = pr.Risky ? "[确认] " : "";
-            DrawText(g, titlePrefix + pr.Title,
-                     new RectangleF(pl.CardRect.X + 24f, pl.CardRect.Y + 5f, pl.CardRect.Width - 78f, 22f),
+            float titleX = pl.CardRect.X + 26f;
+            if (pr.Risky) {
+                DrawPill(g, titleX, pl.CardRect.Y + 9f, 52f, 18f, "二次确认", Red, Color.FromArgb(42, Red), Color.FromArgb(130, Red), "Microsoft YaHei UI", 9.5f, true);
+                titleX += 58f;
+            }
+            DrawText(g, pr.Title,
+                     new RectangleF(titleX, pl.CardRect.Y + 6f, pl.CancelRect.X - titleX - 6f, 24f),
                      11.2f, pr.Risky ? Gold : Ink, true, false);
 
             bool hotCancel = IsHotRegion(HitCancelPrompt, pr.Tool, 0);
-            FillRound(g, pl.CancelRect.X, pl.CancelRect.Y, pl.CancelRect.Width, pl.CancelRect.Height, 4f,
-                      hotCancel ? SurfaceHover : Surface, Divider);
+            FillRound(g, pl.CancelRect.X, pl.CancelRect.Y, pl.CancelRect.Width, pl.CancelRect.Height, 5f,
+                      hotCancel ? SurfaceHover : WellBg, hotCancel ? EdgeHover : Divider);
             DrawText(g, "Esc", pl.CancelRect, 10f, hotCancel ? Ink : Subtle, "Consolas", false, false, true);
 
             for (int i = 0; i < pr.Options.Count; i++) {
@@ -1701,35 +2049,42 @@ static partial class Capsule {
                 bool hot = IsHotRegion(HitChoiceOption, pr.Tool, i);
                 bool isCur = (pr.Mode == "cursor" && i == pr.Cur);
 
-                Color fill = armed ? Color.FromArgb(72, 38, 44) : (hot ? SurfaceHover : Surface);
-                Color edge = armed ? Red : (hot ? accent : (isCur ? EdgeHover : Divider));
-                FillRound(g, rc.X, rc.Y, rc.Width, rc.Height, 6f, fill, edge);
+                Color fillTop = armed ? Color.FromArgb(88, 38, 48) : (hot ? Color.FromArgb(42, 48, 68) : WellBg);
+                Color fillBot = armed ? Color.FromArgb(62, 26, 34) : (hot ? Color.FromArgb(30, 36, 52) : Color.FromArgb(18, 22, 34));
+                Color edge = armed ? Red : (hot ? accent : (isCur ? Color.FromArgb(130, accent) : Divider));
+                FillGradientRound(g, rc.X, rc.Y, rc.Width, rc.Height, 7f, fillTop, fillBot, edge, false);
 
-                Color badgeBg = armed ? Red : (isCur ? accent : Color.FromArgb(46, 52, 69));
-                Color badgeFg = (armed || isCur) ? Color.FromArgb(20, 22, 30) : Secondary;
-                FillRound(g, rc.X + 6f, rc.Y + 5f, 18f, 18f, 4f, badgeBg, Color.Empty);
-                DrawText(g, opt.Key, new RectangleF(rc.X + 6f, rc.Y + 5f, 18f, 18f), 10.5f, badgeFg, "Consolas", true, false, true);
+                Color badgeBg = armed ? Red : (isCur ? accent : Color.FromArgb(42, 50, 72));
+                Color badgeFg = (armed || isCur) ? Color.FromArgb(18, 20, 28) : Secondary;
+                FillRound(g, rc.X + 6f, rc.Y + 5f, 20f, 20f, 5f, badgeBg, Color.Empty);
+                DrawText(g, opt.Key, new RectangleF(rc.X + 6f, rc.Y + 5f, 20f, 20f), 10.5f, badgeFg, "Consolas", true, false, true);
 
-                string label = armed ? ("再次点击确认：" + opt.Label) : opt.Label;
-                Color textFg = armed ? Ink : (hot ? Ink : Secondary);
-                DrawText(g, label, new RectangleF(rc.X + 30f, rc.Y, rc.Width - 38f, rc.Height), 11.2f, textFg, armed || isCur, false);
+                string label = opt.Label;
+                if (armed) {
+                    int secLeft = Math.Max(1, (int)Math.Ceiling((armedUntil - DateTime.UtcNow).TotalSeconds));
+                    label = "再次点击确认 (" + secLeft.ToString(Inv) + "s)：" + opt.Label;
+                }
+                Color textFg = armed ? Ink : (hot || isCur ? Ink : Secondary);
+                DrawText(g, label, new RectangleF(rc.X + 34f, rc.Y, rc.Width - 42f, rc.Height), 11.2f, textFg, armed || isCur, false);
             }
         }
 
-        void DrawReplyBar(Graphics g, float w) {
-            FillRound(g, replyCardRect.X, replyCardRect.Y, replyCardRect.Width, replyCardRect.Height, 8f, CardBg, Divider);
+        void DrawReplyBar(Graphics g, float w, bool drawPlaceholderText) {
+            FillGradientRound(g, replyCardRect.X, replyCardRect.Y, replyCardRect.Width, replyCardRect.Height, 10f, CardTop, CardBottom, Divider, true);
 
             string[] tools = new[] { "AGY", "Codex" };
-            float[] px = new[] { 20f, 72f };
-            float[] pw = new[] { 48f, 56f };
+            float[] px = new[] { 22f, 85f };
+            float[] pw = new[] { 58f, 66f };
             for (int i = 0; i < 2; i++) {
                 string t = tools[i];
                 bool selected = (replyTool == t);
                 Color tint = t == "AGY" ? Purple : Blue;
-                Color fill = selected ? Color.FromArgb(48, tint) : Surface;
-                Color edge = selected ? tint : Divider;
-                FillRound(g, px[i], replyCardRect.Y + 6f, pw[i], 20f, 5f, fill, edge);
-                DrawText(g, t, new RectangleF(px[i], replyCardRect.Y + 6f, pw[i], 20f), 10.5f, selected ? Ink : Secondary, "Segoe UI Semibold", selected, false, true);
+                Color fill = selected ? Color.FromArgb(44, tint) : WellBg;
+                Color edge = selected ? Color.FromArgb(180, tint) : Divider;
+                FillRound(g, px[i], replyCardRect.Y + 7f, pw[i], 22f, 11f, fill, edge);
+                if (t == "AGY") DrawAgyIcon(g, px[i] + 12f, replyCardRect.Y + 18f, 4.0f, selected ? tint : Subtle);
+                else DrawCodexIcon(g, px[i] + 12f, replyCardRect.Y + 18f, 3.7f, selected ? tint : Subtle);
+                DrawText(g, t, new RectangleF(px[i] + 19f, replyCardRect.Y + 7f, pw[i] - 24f, 22f), 10.5f, selected ? Ink : Secondary, "Segoe UI Semibold", selected, false, true);
             }
 
             string hint = sendFeedback;
@@ -1756,7 +2111,7 @@ static partial class Capsule {
                                 hint = "等待登录/选择会话";
                                 hintColor = Gold;
                             } else {
-                                hint = "回车发送";
+                                hint = "Enter 发送";
                                 hintColor = Subtle;
                             }
                         }
@@ -1764,76 +2119,109 @@ static partial class Capsule {
                 }
             }
             if (hint.Length > 0) {
-                DrawText(g, hint, new RectangleF(134f, replyCardRect.Y + 6f, w - 154f, 20f), 10.5f, hintColor, false, true);
+                DrawText(g, hint, new RectangleF(156f, replyCardRect.Y + 7f, w - 178f, 22f), 10.2f, hintColor, false, true);
             }
 
+            Color activeTint = replyTool == "AGY" ? Purple : Blue;
+            Color activeDeep = replyTool == "AGY" ? PurpleDeep : BlueDeep;
             bool inputFocused = replyBox != null && replyBox.Focused;
-            FillRound(g, replyInputFrame.X, replyInputFrame.Y, replyInputFrame.Width, replyInputFrame.Height, 6f,
-                      Surface, inputFocused ? Blue : Divider);
+            FillRound(g, replyInputFrame.X, replyInputFrame.Y, replyInputFrame.Width, replyInputFrame.Height, 8f,
+                      WellBg, inputFocused ? activeTint : Divider);
+            if (drawPlaceholderText) {
+                DrawText(g, "输入给 " + replyTool + " 的简短回复，Enter 发送…",
+                         replyBoxRect, 11.2f, Subtle, "Microsoft YaHei UI", false, false, false);
+            }
 
+            bool targetReady = (source != null && current != null && current.Panes.ContainsKey(replyTool) && current.Panes[replyTool]);
             bool hotSend = IsHotKind(HitSendText);
-            Color sendBg = sending ? Color.FromArgb(46, 52, 69) : (hotSend ? Color.FromArgb(88, 168, 232) : Color.FromArgb(52, 108, 158));
-            FillRound(g, sendBtnRect.X, sendBtnRect.Y, sendBtnRect.Width, sendBtnRect.Height, 6f,
-                      sendBg, hotSend ? Blue : Divider);
-            DrawText(g, sending ? "…" : "发送", sendBtnRect, 11.2f, Ink, "Microsoft YaHei UI", true, false, true);
+            Color sTop = sending ? Color.FromArgb(44, 52, 72) : (!targetReady ? Color.FromArgb(38, 45, 64) : (hotSend ? activeTint : Color.FromArgb(200, activeTint)));
+            Color sBot = sending ? Color.FromArgb(32, 38, 56) : (!targetReady ? Color.FromArgb(28, 34, 50) : activeDeep);
+            Color sText = targetReady && !sending ? Color.FromArgb(14, 18, 28) : Secondary;
+            FillGradientRound(g, sendBtnRect.X, sendBtnRect.Y, sendBtnRect.Width, sendBtnRect.Height, 8f,
+                              sTop, sBot, hotSend ? Ink : Color.FromArgb(60, activeTint), true);
+            DrawText(g, sending ? "…" : "发送", sendBtnRect, 11.2f, sText, "Microsoft YaHei UI", true, false, true);
         }
 
-        void DrawSummaryCard(Graphics g, float x, float y, float w, float h, string tool, Color tint) {
-            bool flash = IsFlashing(tool);
-            bool hasPrompt = current != null && current.Prompts.ContainsKey(tool);
-            bool selected = (replyTool == tool);
-            Color border = flash ? Color.FromArgb(145, Green) : (hasPrompt ? Color.FromArgb(130, Gold) : (selected ? Color.FromArgb(95, tint) : Color.Empty));
-            Color fill = flash ? Color.FromArgb(34, 48, 49) : CardBg;
-            FillRound(g, x, y, w, h, 7f, fill, border);
-
-            float cy = y + h / 2f;
-            if (tool == "AGY") DrawAgyIcon(g, x + 14f, cy, 5.5f, tint);
-            else DrawCodexIcon(g, x + 14f, cy, 5.2f, tint);
-
-            DrawText(g, tool, new RectangleF(x + 24f, y, 36f, h), 12f, tint, "Segoe UI Semibold", false, false, false);
-            bool open = current != null && current.Panes.ContainsKey(tool) && current.Panes[tool];
-            string pText = current == null ? "未知" : (open ? "面板已打开" : "面板未打开");
-            DrawText(g, pText, new RectangleF(x + 62f, y, 68f, h), 11f, open ? Secondary : Subtle, false, false);
-
-            PromptInfo pr;
-            if (current != null && current.Prompts.TryGetValue(tool, out pr)) {
-                DrawText(g, "待选择 (" + pr.Options.Count + " 项)", new RectangleF(x + 132f, y, w - 160f, h), 11f, Gold, true, true);
-                DrawStatusGlyph(g, x + w - 15f, cy, 5.6f, "pending", open, true);
-                return;
-            }
-            EventItem ev = LatestEvent(current, tool);
-            if (ev == null) {
-                DrawText(g, current == null ? "—" : "暂无会话", new RectangleF(x + 132f, y, w - 144f, h), 11.5f, Subtle, false, true);
-            } else {
-                string label = States[ev.State] + " " + LocalTime(ev.Epoch).ToString("HH:mm");
-                DrawText(g, label, new RectangleF(x + 132f, y, w - 160f, h), 11f, StateColor(ev.State), true, true);
-                DrawStatusGlyph(g, x + w - 15f, cy, 5.6f, ev.State, open, true);
-            }
-        }
-
-        void DrawEventRow(Graphics g, float x, float y, float w, float h, EventItem item) {
+        void DrawEventRow(Graphics g, float x, float y, float w, float h, EventItem item, bool alt) {
+            if (alt) FillRound(g, x, y + 1f, w, h - 2f, 6f, Color.FromArgb(16, 255, 255, 255), Color.Empty);
             float cy = y + h / 2f;
             Color tint = item.Tool == "AGY" ? Purple : Blue;
-            if (item.Tool == "AGY") DrawAgyIcon(g, x + 6f, cy, 4.4f, tint);
-            else DrawCodexIcon(g, x + 6f, cy, 4.2f, tint);
+            if (item.Tool == "AGY") DrawAgyIcon(g, x + 10f, cy, 4.4f, tint);
+            else DrawCodexIcon(g, x + 10f, cy, 4.2f, tint);
 
-            DrawText(g, item.Tool, new RectangleF(x + 15f, y, 40f, h), 11.5f, tint, "Segoe UI Semibold", false, false, false);
-            DrawText(g, item.Id, new RectangleF(x + 56f, y, 66f, h), 11f, Subtle, "Consolas", false, false, false);
-            DrawStatusGlyph(g, x + 132f, cy, 5.1f, item.State, true, true);
-            DrawText(g, ShortStates[item.State], new RectangleF(x + 144f, y, 118f, h), 11.5f, StateColor(item.State), true, false);
-            DrawText(g, LocalTime(item.Epoch).ToString("HH:mm"), new RectangleF(x + w - 48f, y, 48f, h), 11f, Secondary, "Consolas", false, true, false);
+            DrawText(g, item.Tool, new RectangleF(x + 20f, y, 42f, h), 11.2f, tint, "Segoe UI Semibold", true, false, false);
+            DrawPill(g, x + 64f, cy - 8f, 64f, 16f, item.Id, Secondary, WellBg, Divider, "Consolas", 9.8f, false);
+            DrawStatusGlyph(g, x + 144f, cy, 4.9f, item.State, true, true, animPhase);
+            DrawText(g, ShortStates[item.State], new RectangleF(x + 156f, y, 118f, h), 11.2f, StateColor(item.State), true, false);
+            DrawText(g, LocalTime(item.Epoch).ToString("HH:mm"), new RectangleF(x + w - 50f, y, 44f, h), 10.8f, Secondary, "Consolas", false, true, false);
+        }
+
+        void DrawTokenSummaryCard(Graphics g) {
+            bool hot = IsHotKind(HitTokenLink);
+            Color topC = hot ? CardHoverTop : CardTop;
+            Color botC = hot ? CardHoverBot : CardBottom;
+            Color bd = hot ? EdgeHover : Divider;
+            FillGradientRound(g, tokenBarRect.X, tokenBarRect.Y, tokenBarRect.Width, tokenBarRect.Height, 10f, topC, botC, bd, true);
+            DrawAmbientGlow(g, tokenBarRect.X + 26f, tokenBarRect.Y + 27f, 34f, 24f, Color.FromArgb(26, PurpleDeep));
+            DrawAmbientGlow(g, tokenBarRect.Right - 46f, tokenBarRect.Y + 27f, 44f, 24f, Color.FromArgb(20, BlueDeep));
+
+            DrawTokenBarsIcon(g, tokenBarRect.X + 10f, tokenBarRect.Y + 13f, 28f);
+
+            string tokTitle = "Token 统计";
+            string tokSub = source == null ? "配置 source.conf 后同步" : "等待同步";
+            long av = 0L;
+            long cv = 0L;
+            if (usage != null && !usage.HubError) {
+                tokTitle = "今日 " + ShortNum(usage.Days[0].Total) + "  ·  累计 " + ShortNum(usage.Days[7].Total);
+                tokSub = "AGY " + ShortNum(usage.Days[7].A) + " · Codex " + ShortNum(usage.Days[7].C);
+                av = usage.Days[7].A.HasValue ? usage.Days[7].A.Value : 0L;
+                cv = usage.Days[7].C.HasValue ? usage.Days[7].C.Value : 0L;
+            } else if (usage != null && usage.HubError) {
+                tokSub = "账本暂不可读，将自动重试";
+            }
+            DrawText(g, tokTitle, new RectangleF(tokenBarRect.X + 46f, tokenBarRect.Y + 6f, tokenBarRect.Width - 118f, 18f), 11.8f, Ink, true, false);
+            DrawText(g, tokSub, new RectangleF(tokenBarRect.X + 46f, tokenBarRect.Y + 24f, tokenBarRect.Width - 118f, 15f), 10.2f, Secondary, false, false);
+
+            // Inline mini proportion bar
+            DrawStackedHBar(g, tokenBarRect.X + 46f, tokenBarRect.Y + 42f, tokenBarRect.Width - 122f, 4f, av, cv);
+
+            // Right pill button
+            DrawPill(g, tokenBarRect.Right - 64f, tokenBarRect.Y + 16f, 54f, 22f, "明细 ›",
+                     Blue, hot ? Color.FromArgb(46, Blue) : Color.FromArgb(24, Blue), Color.FromArgb(80, Blue),
+                     "Microsoft YaHei UI", 10.5f, true);
+        }
+
+        static void DrawStackedHBar(Graphics g, float x, float y, float w, float h, long av, long cv) {
+            float r = h / 2f;
+            FillRound(g, x, y, w, h, r, Color.FromArgb(38, 44, 62), Color.Empty);
+            long sum = av + cv;
+            if (sum <= 0L) return;
+            float gap = (av > 0 && cv > 0) ? 2f : 0f;
+            float usable = Math.Max(0f, w - gap);
+            float aw = av > 0 ? Math.Max(4f, (float)(usable * ((double)av / sum))) : 0f;
+            if (aw > usable) aw = usable;
+            if (av > 0) {
+                FillGradientRound(g, x, y, aw, h, r, Purple, PurpleDeep, Color.Empty, false);
+            }
+            if (cv > 0) {
+                float cx = x + (av > 0 ? aw + gap : 0f);
+                float cw = Math.Max(0f, x + w - cx);
+                if (cw >= 3f) FillGradientRound(g, cx, y, cw, h, r, Blue, BlueDeep, Color.Empty, false);
+            }
         }
 
         void DrawTokenBody(Graphics g, float w) {
-            FillRound(g, 12f, 48f, 96f, 24f, 6f, IsHotKind(HitBack) ? CardHover : CardBg, Color.Empty);
-            DrawText(g, "← 返回状态", new RectangleF(12f, 48f, 96f, 24f), 11.5f, Ink, "Microsoft YaHei UI", false, false, true);
+            bool hotBack = IsHotKind(HitBack);
+            FillGradientRound(g, 14f, 56f, 94f, 26f, 8f, hotBack ? CardHoverTop : CardTop, hotBack ? CardHoverBot : CardBottom, hotBack ? EdgeHover : Divider, true);
+            DrawText(g, "‹ 返回状态", new RectangleF(14f, 56f, 94f, 26f), 11f, Ink, "Microsoft YaHei UI", false, false, true);
 
-            FillRound(g, w - 102f, 48f, 90f, 24f, 6f, IsHotKind(HitDaily) ? CardHover : CardBg, Color.Empty);
+            bool hotDaily = IsHotKind(HitDaily);
+            FillGradientRound(g, w - 108f, 56f, 94f, 26f, 8f, hotDaily ? CardHoverTop : CardTop, hotDaily ? CardHoverBot : CardBottom, hotDaily ? Blue : Divider, true);
             if (!dailyView) {
-                DrawCalendarIcon(g, w - 94f, 54f, 11f, Blue);
-                DrawText(g, "每日明细", new RectangleF(w - 80f, 48f, 64f, 24f), 11.5f, Blue, "Microsoft YaHei UI", true, false, true);
+                DrawCalendarIcon(g, w - 98f, 63f, 11f, Blue);
+                DrawText(g, "每日明细", new RectangleF(w - 83f, 56f, 62f, 26f), 11f, Blue, "Microsoft YaHei UI", true, false, true);
             } else {
-                DrawText(g, "返回概览", new RectangleF(w - 102f, 48f, 90f, 24f), 11.5f, Blue, "Microsoft YaHei UI", true, false, true);
+                DrawText(g, "趋势概览", new RectangleF(w - 108f, 56f, 94f, 26f), 11f, Blue, "Microsoft YaHei UI", true, false, true);
             }
 
             if (dailyView) {
@@ -1841,102 +2229,304 @@ static partial class Capsule {
                 return;
             }
 
+            // Segmented tabs inside WellBg
             string[] tabLabels = new[] { "今日", "近 7 天", "累计" };
-            float tw = (w - 24f) / 3f;
-            FillRound(g, 12f, 78f, w - 24f, 24f, 6f, CardBg, Color.Empty);
+            float tw = (w - 28f) / 3f;
+            FillRound(g, 14f, 90f, w - 28f, 28f, 9f, WellBg, Divider);
             for (int i = 0; i < 3; i++) {
-                float tx = 12f + i * tw;
-                if (i == tab) FillRound(g, tx + 2f, 80f, tw - 4f, 20f, 5f, SurfaceHover, EdgeIdle);
-                DrawText(g, tabLabels[i], new RectangleF(tx, 78f, tw, 24f), 11.5f, i == tab ? Ink : Secondary, "Microsoft YaHei UI", i == tab, false, true);
+                float tx = 14f + i * tw;
+                bool active = (i == tab);
+                if (active) {
+                    FillGradientRound(g, tx + 2.5f, 92.5f, tw - 5f, 23f, 7f, CardHoverTop, CardBottom, EdgeHover, true);
+                }
+                DrawText(g, tabLabels[i], new RectangleF(tx, 90f, tw, 28f), 11.2f, active ? Ink : Secondary, "Microsoft YaHei UI", active, false, true);
             }
 
             Day d = usage != null ? usage.Period(tab) : new Day();
-            FillRound(g, 12f, 112f, w - 24f, 136f, 8f, CardBg, Divider);
 
-            string syncLabel = (usage != null && !string.IsNullOrEmpty(usage.Sync)) ? (usage.Sync + " 同步") : "等待 WSL 同步";
-            DrawText(g, "账本合计", new RectangleF(22f, 118f, 80f, 18f), 11.5f, Secondary, false, false);
-            DrawText(g, syncLabel, new RectangleF(w - 122f, 118f, 100f, 18f), 10.5f, Subtle, false, true);
-            DrawText(g, ShortNum(d.Total), new RectangleF(22f, 135f, 160f, 24f), 18f, Ink, "Segoe UI Semibold", true, false, false);
-            DrawText(g, ExactNum(d.Total), new RectangleF(w - 150f, 139f, 128f, 18f), 11f, Subtle, "Consolas", false, true, false);
+            // Hero KPI & dual breakdown card
+            FillGradientRound(g, 14f, 126f, w - 28f, 136f, 10f, CardTop, CardBottom, Divider, true);
+            DrawAmbientGlow(g, 76f, 152f, 72f, 34f, Color.FromArgb(24, PurpleDeep));
+            DrawAmbientGlow(g, w - 82f, 156f, 76f, 34f, Color.FromArgb(22, BlueDeep));
 
-            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 22f, 162.5f, w - 22f, 162.5f);
+            string syncLabel = (usage != null && !string.IsNullOrEmpty(usage.Sync)) ? (usage.Sync + " 同步") : "等待同步";
+            DrawText(g, "账本合计", new RectangleF(24f, 133f, 80f, 16f), 10.8f, Secondary, false, false);
+            DrawPill(g, w - 98f, 133f, 74f, 17f, syncLabel, Green, Color.FromArgb(22, Green), Color.FromArgb(62, Green), "Microsoft YaHei UI", 9.6f, false);
 
-            float barX = 22f;
-            float barY = 169f;
-            float barW = w - 44f;
-            float barH = 5f;
-            FillRound(g, barX, barY, barW, barH, 2.5f, Color.FromArgb(46, 51, 66), Color.Empty);
+            DrawText(g, ShortNum(d.Total), new RectangleF(24f, 149f, 168f, 30f), 22f, Ink, "Segoe UI Semibold", true, false, false);
+            DrawText(g, ExactNum(d.Total), new RectangleF(w - 160f, 155f, 136f, 20f), 11f, Subtle, "Consolas", false, true, false);
+
             long av = d.A.HasValue ? d.A.Value : 0L;
             long cv = d.C.HasValue ? d.C.Value : 0L;
             long sum = av + cv;
-            if (sum > 0) {
-                float gap = (av > 0 && cv > 0) ? 2f : 0f;
-                float usable = barW - gap;
-                float aw = (float)(usable * ((double)av / sum));
-                float cw = usable - aw;
-                if (av > 0) FillRound(g, barX, barY, Math.Max(3f, aw), barH, 2.5f, Purple, Color.Empty);
-                if (cv > 0) {
-                    float cx = barX + (av > 0 ? Math.Max(3f, aw) + gap : 0f);
-                    float finalCw = Math.Max(0f, Math.Min(cw, barX + barW - cx));
-                    if (finalCw >= 2f) FillRound(g, cx, barY, finalCw, barH, 2.5f, Blue, Color.Empty);
+            DrawStackedHBar(g, 24f, 183f, w - 48f, 7f, av, cv);
+
+            string pctLeft = sum > 0 ? ("AGY " + (int)Math.Round(100.0 * av / sum) + "%") : "AGY -";
+            string pctRight = sum > 0 ? ("Codex " + (int)Math.Round(100.0 * cv / sum) + "%") : "Codex -";
+            DrawText(g, pctLeft, new RectangleF(24f, 193f, 120f, 14f), 9.6f, Purple, "Segoe UI Semibold", true, false, false);
+            DrawText(g, pctRight, new RectangleF(w - 144f, 193f, 120f, 14f), 9.6f, Blue, "Segoe UI Semibold", true, true, false);
+
+            // Side-by-side breakdown wells (164x46 each)
+            DrawBreakdownWell(g, 24f, 210f, 164f, 46f, "AGY", Purple, d.A, d.AIn, d.AOut, d.ACache);
+            DrawBreakdownWell(g, 196f, 210f, 164f, 46f, "Codex", Blue, d.C, d.CIn, d.COut, d.CCache);
+
+            // 7-day stacked bar chart card
+            DrawSevenDayChartCard(g, 14f, 270f, w - 28f, 104f);
+        }
+
+        void DrawBreakdownWell(Graphics g, float x, float y, float w, float h, string tool, Color tint,
+                               long? total, long? inp, long? outp, long? cache) {
+            FillRound(g, x, y, w, h, 8f, WellBg, Divider);
+            // 2px top color accent strip
+            FillRound(g, x + 12f, y + 1f, w - 24f, 2.2f, 1.1f, tint, Color.Empty);
+            if (tool == "AGY") DrawAgyIcon(g, x + 13f, y + 17f, 4.4f, tint);
+            else DrawCodexIcon(g, x + 13f, y + 17f, 4.2f, tint);
+            DrawText(g, tool, new RectangleF(x + 22f, y + 8f, 48f, 18f), 11f, tint, "Segoe UI Semibold", true, false, false);
+            DrawText(g, ShortNum(total), new RectangleF(x + 70f, y + 8f, w - 79f, 18f), 11.8f, Ink, "Consolas", true, true, false);
+            string sub = "入 " + ShortNum(inp) + " · 出 " + ShortNum(outp) + " · 缓 " + ShortNum(cache);
+            DrawText(g, sub, new RectangleF(x + 9f, y + 27f, w - 18f, 15f), 9.4f, Subtle, "Microsoft YaHei UI", false, false, false);
+        }
+
+        void DrawSevenDayChartCard(Graphics g, float x, float y, float w, float h) {
+            FillGradientRound(g, x, y, w, h, 10f, CardTop, CardBottom, Divider, true);
+            DrawText(g, "近 7 日趋势", new RectangleF(x + 12f, y + 7f, 76f, 16f), 10.8f, Secondary, true, false);
+
+            // Legend dots
+            using (var pb = new SolidBrush(Purple)) g.FillEllipse(pb, x + 88f, y + 12f, 6f, 6f);
+            DrawText(g, "AGY", new RectangleF(x + 97f, y + 7f, 32f, 16f), 9.6f, Subtle, "Segoe UI Semibold", false, false, false);
+            using (var bb = new SolidBrush(Blue)) g.FillEllipse(bb, x + 128f, y + 12f, 6f, 6f);
+            DrawText(g, "Codex", new RectangleF(x + 137f, y + 7f, 40f, 16f), 9.6f, Subtle, "Segoe UI Semibold", false, false, false);
+
+            // Right badge: native Codex delta if present, else peak
+            long peak = 0L;
+            for (int i = 0; i < 7; i++) {
+                long tv = 0L;
+                if (usage != null) {
+                    long? dt = usage.Days[i].Total;
+                    if (dt.HasValue) tv = dt.Value;
                 }
+                if (tv > peak) peak = tv;
+            }
+            long? todayDelta = (usage != null && usage.Date != DateTime.MinValue) ? journal.TodayDelta(usage.Date) : null;
+            string rightInfo = todayDelta.HasValue && todayDelta.Value > 0
+                ? ("今日增量 +" + ShortNum(todayDelta.Value))
+                : ("峰值 " + ShortNum(peak > 0 ? (long?)peak : null));
+            DrawText(g, rightInfo, new RectangleF(x + w - 122f, y + 7f, 110f, 16f), 9.6f, todayDelta.HasValue && todayDelta.Value > 0 ? Green : Subtle, "Consolas", false, true, false);
+
+            float chartX = x + 14f;
+            float chartW = w - 28f;
+            float chartTop = y + 29f;
+            float chartBot = y + h - 22f;
+            float chartH = chartBot - chartTop;
+
+            // Subtle dashed mid & base gridlines
+            using (var gp = new Pen(Color.FromArgb(46, EdgeHover), 1f)) {
+                gp.DashStyle = DashStyle.Dash;
+                g.DrawLine(gp, chartX, chartTop + chartH * 0.5f, chartX + chartW, chartTop + chartH * 0.5f);
+            }
+            using (var bp = new Pen(Divider, 1f)) {
+                g.DrawLine(bp, chartX, chartBot, chartX + chartW, chartBot);
             }
 
-            DrawAgyIcon(g, 27f, 189f, 4.4f, Purple);
-            DrawText(g, "AGY", new RectangleF(36f, 180f, 40f, 18f), 11.5f, Purple, "Segoe UI Semibold", false, false, false);
-            DrawText(g, ShortNum(d.A), new RectangleF(76f, 180f, 60f, 18f), 11.5f, Ink, true, false);
-            DrawText(g, "输入 " + ShortNum(d.AIn) + " · 输出 " + ShortNum(d.AOut) + " · 缓存 " + ShortNum(d.ACache),
-                     new RectangleF(134f, 180f, w - 156f, 18f), 10.5f, Subtle, false, true);
+            DateTime baseDate = (usage != null && usage.Date != DateTime.MinValue) ? usage.Date : DateTime.Now.Date;
+            float slotW = chartW / 7f;
+            float barW = Math.Min(26f, slotW - 14f);
 
-            DrawCodexIcon(g, 27f, 211f, 4.2f, Blue);
-            DrawText(g, "Codex", new RectangleF(36f, 202f, 40f, 18f), 11.5f, Blue, "Segoe UI Semibold", false, false, false);
-            DrawText(g, ShortNum(d.C), new RectangleF(76f, 202f, 60f, 18f), 11.5f, Ink, true, false);
-            DrawText(g, "输入 " + ShortNum(d.CIn) + " · 输出 " + ShortNum(d.COut) + " · 缓存 " + ShortNum(d.CCache),
-                     new RectangleF(134f, 202f, w - 156f, 18f), 10.5f, Subtle, false, true);
+            for (int col = 0; col < 7; col++) {
+                int dayIdx = 6 - col; // oldest left -> today right
+                bool isToday = (dayIdx == 0);
+                float cx = chartX + col * slotW + slotW / 2f;
+                float bx = cx - barW / 2f;
 
-            string note = (usage == null || (!d.A.HasValue && !d.C.HasValue))
-                ? "等待 WSL 记账器上报用量"
-                : (usage.HubError ? "账本暂不可读，将自动重试" : "分别统计 · 按会话真实增量汇总");
-            DrawText(g, note, new RectangleF(22f, 225f, w - 44f, 18f), 10.5f, usage != null && usage.HubError ? Red : Subtle, false, false);
+                if (isToday) {
+                    FillRound(g, bx - 5f, chartTop - 2f, barW + 10f, chartH + 19f, 6f, Color.FromArgb(14, Blue), Color.Empty);
+                }
 
-            FillRound(g, 12f, 256f, w - 24f, 44f, 8f, CardBg, Color.Empty);
-            long? nativeSnap = usage != null ? usage.Native : null;
-            long? todayDelta = (usage != null && usage.Date != DateTime.MinValue) ? journal.TodayDelta(usage.Date) : null;
-            DrawText(g, "WSL Codex 累计", new RectangleF(22f, 261f, 140f, 16f), 11f, Secondary, false, false);
-            DrawText(g, ExactNum(nativeSnap), new RectangleF(w - 150f, 261f, 128f, 16f), 11.5f, Ink, "Consolas", false, true, false);
-            DrawText(g, "今日观测增量", new RectangleF(22f, 279f, 140f, 16f), 10.5f, Subtle, false, false);
-            string deltaStr = todayDelta.HasValue ? ("+" + ExactNum(todayDelta.Value)) : "-";
-            DrawText(g, deltaStr, new RectangleF(w - 150f, 279f, 128f, 16f), 11f, Green, "Consolas", false, true, false);
+                long av = 0L;
+                long cv = 0L;
+                if (usage != null) {
+                    av = usage.Days[dayIdx].A.HasValue ? usage.Days[dayIdx].A.Value : 0L;
+                    cv = usage.Days[dayIdx].C.HasValue ? usage.Days[dayIdx].C.Value : 0L;
+                }
+                long tot = av + cv;
+                if (peak > 0 && tot > 0) {
+                    float totalH = Math.Max(4f, (float)(chartH * ((double)tot / peak)));
+                    float aH = av > 0 ? Math.Max(2f, totalH * ((float)av / tot)) : 0f;
+                    float cH = cv > 0 ? Math.Max(2f, totalH - aH) : 0f;
+                    float curY = chartBot;
+                    if (cH > 0f) {
+                        curY -= cH;
+                        FillGradientRound(g, bx, curY, barW, cH, 3f, Blue, BlueDeep, Color.Empty, false);
+                    }
+                    if (aH > 0f) {
+                        float gap = cH > 0f ? 2.0f : 0f;
+                        curY -= aH;
+                        float drawH = Math.Max(2f, aH - gap);
+                        if (drawH > 2.0f) {
+                            FillGradientRound(g, bx, curY, barW, drawH, 3f, Purple, PurpleDeep, Color.Empty, false);
+                        } else {
+                            FillRound(g, bx, curY, barW, drawH, 1.5f, Purple, Color.Empty);
+                        }
+                    }
+                } else {
+                    FillRound(g, bx, chartBot - 3f, barW, 3f, 1.5f, Color.FromArgb(40, EdgeIdle), Color.Empty);
+                }
+
+                string lbl = isToday ? "今日" : baseDate.AddDays(-dayIdx).ToString("MM/dd", Inv);
+                DrawText(g, lbl, new RectangleF(cx - slotW / 2f, chartBot + 3f, slotW, 15f), 9.4f, isToday ? Ink : Subtle, isToday ? "Microsoft YaHei UI" : "Consolas", isToday, false, true);
+            }
         }
 
         void DrawDailyTable(Graphics g, float w) {
-            DrawText(g, "日期", new RectangleF(14f, 80f, 52f, 20f), 11f, Subtle, true, false);
-            DrawText(g, "AGY", new RectangleF(68f, 80f, 64f, 20f), 11f, Purple, true, true);
-            DrawText(g, "Codex", new RectangleF(136f, 80f, 62f, 20f), 11f, Blue, true, true);
-            DrawText(g, "WSL 累计", new RectangleF(202f, 80f, 70f, 20f), 11f, Secondary, true, true);
-            DrawText(g, "观测增量", new RectangleF(276f, 80f, 66f, 20f), 11f, Subtle, true, true);
-            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 12f, 101.5f, w - 12f, 101.5f);
+            FillGradientRound(g, 14f, 90f, w - 28f, 284f, 10f, CardTop, CardBottom, Divider, true);
+            DrawText(g, "日期", new RectangleF(26f, 98f, 54f, 20f), 10.6f, Subtle, true, false);
+            DrawText(g, "AGY", new RectangleF(82f, 98f, 64f, 20f), 10.6f, Purple, true, true);
+            DrawText(g, "Codex", new RectangleF(150f, 98f, 64f, 20f), 10.6f, Blue, true, true);
+            DrawText(g, "WSL累计", new RectangleF(218f, 98f, 70f, 20f), 10.6f, Secondary, true, true);
+            DrawText(g, "观测增量", new RectangleF(292f, 98f, 66f, 20f), 10.6f, Green, true, true);
+            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 22f, 121.5f, w - 22f, 121.5f);
 
-            var list = journal.Recent(7);
+            var list = journal.Recent(8);
             if (list.Count == 0) {
-                DrawText(g, "暂无每日记录", new RectangleF(14f, 112f, w - 28f, 24f), 12f, Secondary, false, false);
+                DrawText(g, "暂无每日记录", new RectangleF(26f, 134f, w - 52f, 24f), 12f, Secondary, false, false);
             } else {
                 string todayKey = DateTime.Now.ToString("yyyy-MM-dd", Inv);
                 for (int i = 0; i < list.Count; i++) {
-                    float y = 106f + i * 24f;
+                    float y = 126f + i * 27f;
                     string dk = list[i].Key;
                     JournalRow r = list[i].Value;
-                    string dLabel = dk == todayKey ? "今天" : dk.Substring(5).Replace('-', '/');
-                    DrawText(g, dLabel, new RectangleF(14f, y, 52f, 22f), 11f, dk == todayKey ? Ink : Secondary, dk == todayKey, false);
-                    DrawText(g, ShortNum(r.HubAgy), new RectangleF(68f, y, 64f, 22f), 11f, Ink, "Consolas", false, true, false);
-                    DrawText(g, ShortNum(r.HubCodex), new RectangleF(136f, y, 62f, 22f), 11f, Ink, "Consolas", false, true, false);
-                    DrawText(g, ShortNum(r.CodexSnap), new RectangleF(202f, y, 70f, 22f), 11f, Secondary, "Consolas", false, true, false);
+                    bool isToday = (dk == todayKey);
+                    if (isToday) {
+                        FillRound(g, 20f, y, w - 40f, 24f, 6f, Color.FromArgb(20, Green), Color.FromArgb(44, Green));
+                        FillRound(g, 22f, y + 5f, 2.8f, 14f, 1.4f, Green, Color.Empty);
+                    } else if ((i % 2) == 1) {
+                        FillRound(g, 20f, y, w - 40f, 24f, 6f, Color.FromArgb(14, 255, 255, 255), Color.Empty);
+                    }
+                    string dLabel = isToday ? "今天" : dk.Substring(5).Replace('-', '/');
+                    DrawText(g, dLabel, new RectangleF(29f, y, 50f, 24f), 10.8f, isToday ? Ink : Secondary, isToday, false);
+                    DrawText(g, ShortNum(r.HubAgy), new RectangleF(82f, y, 64f, 24f), 10.8f, Ink, "Consolas", false, true, false);
+                    DrawText(g, ShortNum(r.HubCodex), new RectangleF(150f, y, 64f, 24f), 10.8f, Ink, "Consolas", false, true, false);
+                    DrawText(g, ShortNum(r.CodexSnap), new RectangleF(218f, y, 70f, 24f), 10.8f, Secondary, "Consolas", false, true, false);
                     string dStr = r.CodexDelta.HasValue ? ("+" + ShortNum(r.CodexDelta.Value)) : "-";
-                    DrawText(g, dStr, new RectangleF(276f, y, 66f, 22f), 11f, Green, "Consolas", false, true, false);
+                    DrawText(g, dStr, new RectangleF(292f, y, 66f, 24f), 10.8f, Green, "Consolas", false, true, false);
                 }
             }
-            string foot = (usage != null && usage.SaveError) ? "记录未保存，将自动重试" : "末列仅为 Codex 观测值 · 保存于 token-daily.tsv";
-            DrawText(g, foot, new RectangleF(14f, 282f, w - 28f, 18f), 10.5f, usage != null && usage.SaveError ? Red : Subtle, false, false);
+
+            using (var p = new Pen(Divider, 1f)) g.DrawLine(p, 22f, 344.5f, w - 22f, 344.5f);
+            long? nativeSnap = usage != null ? usage.Native : null;
+            string foot = (usage != null && usage.SaveError)
+                ? "记录未保存，将自动重试"
+                : ("Codex 累计 " + ExactNum(nativeSnap) + " · 保存于 token-daily.tsv");
+            DrawText(g, foot, new RectangleF(24f, 349f, w - 48f, 20f), 10.0f, usage != null && usage.SaveError ? Red : Subtle, false, false);
+        }
+
+        internal Bitmap CapturePreviewBitmap(float previewScale) {
+            float prevScale = scale;
+            scale = previewScale;
+            ComputeLayout();
+            int pw = Math.Max(1, (int)Math.Ceiling(LogicalWidth * previewScale));
+            int ph = Math.Max(1, (int)Math.Ceiling(layoutHeight * previewScale));
+            var bmp = new Bitmap(pw, ph, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bmp)) {
+                g.Clear(Color.Transparent);
+                g.ScaleTransform(previewScale, previewScale);
+                PaintSurface(g, LogicalWidth, layoutHeight, false, expanded && !tokenView);
+            }
+            scale = prevScale;
+            return bmp;
+        }
+
+        internal void LoadSamplePreviewData(string mode) {
+            source = Source.Config("distribution=Demo-WSL\nuser=demo\n");
+            connection = "WSL 已监控";
+            long nowEp = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            var v = new View();
+            v.Panes["AGY"] = true;
+            v.Panes["Codex"] = true;
+            v.Events.Add(new EventItem { Tool = "AGY", Id = "a3f92c10", State = "working", Epoch = nowEp - 12 });
+            v.Events.Add(new EventItem { Tool = "Codex", Id = "8be41d7a", State = "reply", Epoch = nowEp - 180 });
+            v.Events.Add(new EventItem { Tool = "AGY", Id = "71c04e22", State = "reply", Epoch = nowEp - 960 });
+            v.Ready["AGY"] = true; v.ReadyReason["AGY"] = "ok";
+            v.Ready["Codex"] = true; v.ReadyReason["Codex"] = "ok";
+
+            var u = new Usage {
+                Date = DateTime.Now.Date,
+                Sync = DateTime.Now.ToString("HH:mm"),
+                Native = 1845200L,
+                Key = "0123456789abcdef0123"
+            };
+            long[][] agyDays = new[] {
+                new[] { 128000L, 42000L, 260000L },
+                new[] { 94000L, 31000L, 180000L },
+                new[] { 160000L, 54000L, 310000L },
+                new[] { 72000L, 21000L, 110000L },
+                new[] { 112000L, 39000L, 215000L },
+                new[] { 48000L, 15000L, 84000L },
+                new[] { 142000L, 46000L, 278000L }
+            };
+            long[][] cdxDays = new[] {
+                new[] { 86000L, 29000L, 120000L },
+                new[] { 118000L, 44000L, 195000L },
+                new[] { 62000L, 22000L, 95000L },
+                new[] { 98000L, 35000L, 160000L },
+                new[] { 44000L, 16000L, 68000L },
+                new[] { 78000L, 25000L, 112000L },
+                new[] { 54000L, 19000L, 88000L }
+            };
+            long aInAll = 0, aOutAll = 0, aCacheAll = 0, cInAll = 0, cOutAll = 0, cCacheAll = 0;
+            for (int i = 0; i < 7; i++) {
+                u.Days[i].AIn = agyDays[i][0]; u.Days[i].AOut = agyDays[i][1]; u.Days[i].ACache = agyDays[i][2];
+                u.Days[i].CIn = cdxDays[i][0]; u.Days[i].COut = cdxDays[i][1]; u.Days[i].CCache = cdxDays[i][2];
+                aInAll += agyDays[i][0]; aOutAll += agyDays[i][1]; aCacheAll += agyDays[i][2];
+                cInAll += cdxDays[i][0]; cOutAll += cdxDays[i][1]; cCacheAll += cdxDays[i][2];
+            }
+            u.Days[7].AIn = aInAll + 920000L; u.Days[7].AOut = aOutAll + 310000L; u.Days[7].ACache = aCacheAll + 1850000L;
+            u.Days[7].CIn = cInAll + 680000L; u.Days[7].COut = cOutAll + 240000L; u.Days[7].CCache = cCacheAll + 1120000L;
+            v.Tokens = u;
+            usage = u;
+            current = v;
+            journal.Update(u);
+
+            if (mode == "compact") {
+                expanded = false; tokenView = false; dailyView = false;
+                animPhase = 0.9f;
+            } else if (mode == "prompt") {
+                expanded = true; tokenView = false; dailyView = false;
+                var pr = new PromptInfo {
+                    Tool = "AGY",
+                    Hash = "0123456789ab",
+                    Mode = "cursor",
+                    Risky = true,
+                    Cur = 0,
+                    Title = "Run command: git status && pytest"
+                };
+                pr.Options.Add(new ChoiceOption { Index = 0, Key = "1", Label = "Allow once" });
+                pr.Options.Add(new ChoiceOption { Index = 1, Key = "2", Label = "Allow for session" });
+                pr.Options.Add(new ChoiceOption { Index = 2, Key = "3", Label = "Deny" });
+                v.Prompts["AGY"] = pr;
+                armedKey = "AGY:0123456789ab:0";
+                armedUntil = DateTime.UtcNow.AddSeconds(4);
+                sendFeedback = "再次点击确认：Allow once";
+                sendFeedbackColor = Gold;
+            } else if (mode == "tokens") {
+                expanded = true; tokenView = true; dailyView = false; tab = 1;
+            } else if (mode == "daily") {
+                expanded = true; tokenView = true; dailyView = true;
+            }
+        }
+    }
+
+    internal static void RenderPreviewSuite(string outDir) {
+        Directory.CreateDirectory(outDir);
+        string[] modes = new[] { "compact", "prompt", "tokens", "daily" };
+        string[] names = new[] { "1-compact.png", "2-expanded-prompt.png", "3-token-overview.png", "4-token-daily.png" };
+        for (int i = 0; i < modes.Length; i++) {
+            using (var w = new Widget(null, true)) {
+                w.LoadSamplePreviewData(modes[i]);
+                using (Bitmap bmp = w.CapturePreviewBitmap(1.5f)) {
+                    bmp.Save(Path.Combine(outDir, names[i]), ImageFormat.Png);
+                }
+            }
         }
     }
 

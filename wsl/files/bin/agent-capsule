@@ -517,23 +517,23 @@ fi
 if ! "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fxq Processes; then
   "${mux[@]}" new-window -d -t "=$session:" -n Processes -c "$project" /usr/bin/watch -n 2 -t -x /usr/bin/ps -u "$(id -u)" -o pid,ppid,etime,pcpu,pmem,comm --sort=-pcpu
 fi
-# AgentCapsule theme; applies only to this dedicated tmux server/session.
+# AgentCapsule Obsidian Aura theme; applies only to this dedicated tmux server/session.
 "${mux[@]}" set-option -t "$session" status-interval 2
-"${mux[@]}" set-option -t "$session" status-style 'bg=colour235,fg=colour250'
-"${mux[@]}" set-option -t "$session" status-left-length 20
-"${mux[@]}" set-option -t "$session" status-left '#[bg=colour80,fg=colour235,bold] AgentCapsule #[default] '
+"${mux[@]}" set-option -t "$session" status-style 'bg=colour234,fg=colour250'
+"${mux[@]}" set-option -t "$session" status-left-length 24
+"${mux[@]}" set-option -t "$session" status-left '#[bg=colour141,fg=colour233,bold] ◆ AgentCapsule #[default] '
 if [[ $tokens_enabled != 0 && -x "$tokens_bin" ]]; then
-  "${mux[@]}" set-option -t "$session" status-right-length 110
+  "${mux[@]}" set-option -t "$session" status-right-length 114
   printf -v status_tok_bin '%q' "$tokens_bin"
-  "${mux[@]}" set-option -t "$session" status-right "#[fg=colour222]#($status_tok_bin --tmux-status) #[fg=colour110]| Ctrl+b P 预览 | Ctrl+b T Tokens | Ctrl+q 返回 "
+  "${mux[@]}" set-option -t "$session" status-right "#[fg=colour75]#($status_tok_bin --tmux-status) #[fg=colour243]│ #[fg=colour117]Ctrl+b P 预览 #[fg=colour243]· #[fg=colour141]Ctrl+b T Tokens #[fg=colour243]· #[fg=colour158]Ctrl+q 返回 "
 else
-  "${mux[@]}" set-option -t "$session" status-right-length 76
-  "${mux[@]}" set-option -t "$session" status-right '#[fg=colour110]Ctrl+b P 开关预览 | Ctrl+b T Tokens | Ctrl+q 返回/暂离 '
+  "${mux[@]}" set-option -t "$session" status-right-length 82
+  "${mux[@]}" set-option -t "$session" status-right '#[fg=colour117]Ctrl+b P 开关预览 #[fg=colour243]· #[fg=colour141]Ctrl+b T Tokens #[fg=colour243]· #[fg=colour158]Ctrl+q 返回/暂离 '
 fi
-"${mux[@]}" set-window-option -g window-status-format '#[fg=colour250] #I #W '
-"${mux[@]}" set-window-option -g window-status-current-format '#[fg=colour235,bg=colour222,bold] #I #W #[default]'
-"${mux[@]}" set-window-option -g pane-border-style 'fg=colour238'
-"${mux[@]}" set-window-option -g pane-active-border-style 'fg=colour80'
+"${mux[@]}" set-window-option -g window-status-format '#[fg=colour247] #I #W '
+"${mux[@]}" set-window-option -g window-status-current-format '#[fg=colour233,bg=colour75,bold] #I #W #[default]'
+"${mux[@]}" set-window-option -g pane-border-style 'fg=colour237'
+"${mux[@]}" set-window-option -g pane-active-border-style 'fg=colour141'
 if ! "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fxq Home; then
   "${mux[@]}" new-window -d -t "=$session:" -n Home -c "$project" /usr/bin/python3 -I -B "$HOME/.local/lib/agent-capsule/home.py"
 else
