@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a multi-resolution Windows .ico for AIHubCapsule (pure Python stdlib).
+"""Generate a multi-resolution Windows .ico for AgentCapsule (pure Python stdlib).
 
 Sizes embedded:
   - 16, 24, 32, 48, 64: 32-bit BGRA BMP-DIB + 1bpp AND mask (max .NET 4.x / Explorer compat)
@@ -294,7 +294,7 @@ def build_ico(out_path: Path) -> None:
 
 
 def main() -> int:
-    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent / "aihub-capsule.ico"
+    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent / "agent-capsule.ico"
     build_ico(out_path)
     data = out_path.read_bytes()
     reserved, img_type, count = struct.unpack_from("<HHH", data, 0)

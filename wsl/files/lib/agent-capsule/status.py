@@ -2,7 +2,7 @@ import hashlib, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path.home()
-STATE = HOME / ".local/state/pane-beacon"
+STATE = HOME / ".local/state/agent-capsule"
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 AGENTS = {"Codex", "AGY"}
 STATES = {"working", "reply", "pending", "interrupted", "error", "ended"}
@@ -78,9 +78,9 @@ def _strip_box(ln):
 
 
 def _tmux_sock():
-    sock = os.getenv("PANE_BEACON_SOCKET", "pane-beacon").strip() or "pane-beacon"
+    sock = os.getenv("AGENT_CAPSULE_SOCKET", "agent-capsule").strip() or "agent-capsule"
     if not SOCK_RE.fullmatch(sock):
-        return "pane-beacon"
+        return "agent-capsule"
     return sock
 
 
@@ -462,7 +462,7 @@ def snapshot():
     sock = _tmux_sock()
     panes = _find_agent_panes(sock)
     now = int(time.time())
-    print("PANEBEACON1")
+    print("AGENTCAPSULE1")
     for agent in sorted(AGENTS):
         print(f"panel\t{agent}\t{int(agent in panes)}")
     latest = []

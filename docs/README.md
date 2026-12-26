@@ -1,4 +1,4 @@
-# PaneBeacon 使用指南
+# AgentCapsule 使用指南
 
 [项目首页](../README.md) · [安全与隐私](../SECURITY.md)
 

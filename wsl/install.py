@@ -10,17 +10,17 @@ import sys
 import tempfile
 
 HASHES = {
-    "bin/pane-beacon": "1110d3282e602d53c24a47005ac2eb9208aae46e69a36e913a782b22f3e55450",
-    "bin/pane-beacon-tokens": "e6fb220f5ee8df7aa1f05ce4c299801f80549d2dfdf4dfcbc72847ea29cbd200",
-    "lib/pane-beacon/home.py": "2e7a88de46d301fbac302f31bd62d3d2cd388b2f5ce10e6c755ac3c185a2f821",
-    "lib/pane-beacon/status.py": "e16ade75df3f2df8c8f301f3afadf81223e71d9f7b866d0cbef262b313495571",
-    "lib/pane-beacon/bridge.py": "09fe7776f538b8cb6d80fa1a751e552b09b5913e4473f5f4fcb1bf5d59506425"
+    "bin/agent-capsule": "56253bca8b404540d5daecd6f4b1ab606946a0141525748e4a811a6ad8529f4d",
+    "bin/agent-capsule-tokens": "44bb65f0a7a8bb91e43ede4db0a62ad7df494a3ad5973a19fea0368692d9888a",
+    "lib/agent-capsule/home.py": "9f496d0b64c7fe2317daf6aebad2004b6ed12ac9db87ecf6eb05cdac56797386",
+    "lib/agent-capsule/status.py": "c025b5339cbbf3dba1480b375598e586519f4f0006626f577f517d81798b2c5e",
+    "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
 }
 ROOT = Path(__file__).resolve().parent / "files"
 HOME = Path(os.environ.get("HOME", ""))
 BASE = HOME / ".local"
-RECEIPT = BASE / "share/pane-beacon/installed.json"
-STATE = BASE / "state/pane-beacon"
+RECEIPT = BASE / "share/agent-capsule/installed.json"
+STATE = BASE / "state/agent-capsule"
 WORK = HOME / "work"
 
 def require(ok, message):
@@ -56,7 +56,7 @@ def create(path, data, mode):
             temp.unlink(missing_ok=True)
 
 def main():
-    p = argparse.ArgumentParser(description="PaneBeacon 用户级安装。省略操作时仅检查。")
+    p = argparse.ArgumentParser(description="AgentCapsule 用户级安装。省略操作时仅检查。")
     p.add_argument("action", choices=["check", "install", "rollback"], nargs="?", default="check")
     action = p.parse_args().action
     require(os.geteuid() != 0, "请使用普通 WSL 用户，不能使用 sudo。")

@@ -12,7 +12,7 @@ using Prefs = Capsule.Prefs;
 using EventItem = Capsule.EventItem;
 
 static class SourceTests {
-    const string Empty = "PANEBEACON1\npanel\tAGY\t1\npanel\tCodex\t1\n";
+    const string Empty = "AGENTCAPSULE1\npanel\tAGY\t1\npanel\tCodex\t1\n";
     const string Active = Empty + "event\tAGY\t01234567\tworking\t1760000000\n";
     const string Reply = Empty + "event\tCodex\t89abcdef\treply\t1760000001\n";
 
@@ -35,8 +35,8 @@ static class SourceTests {
             || !args[11].Contains("getpwuid")) {
             return 2;
         }
-        bool isSnap = args[11].Contains(".local/lib/pane-beacon/bridge.py");
-        bool isSend = args[11].Contains(".local/lib/pane-beacon/status.py") && args[11].Contains("'send'");
+        bool isSnap = args[11].Contains(".local/lib/agent-capsule/bridge.py");
+        bool isSend = args[11].Contains(".local/lib/agent-capsule/status.py") && args[11].Contains("'send'");
         if (!isSnap && !isSend) return 2;
         if (args[1] == "Test-One" && args[3] == "sample_a") {
             if (isSnap) Console.Write(Active);
@@ -135,7 +135,7 @@ static class SourceTests {
         cells[0] = "100"; cells[1] = "200"; cells[2] = "300"; cells[3] = "0";
         cells[56] = "100"; cells[57] = "200"; cells[58] = "300"; cells[59] = "0";
         cells[60] = "500"; cells[61] = "50"; cells[62] = "10"; cells[63] = "0";
-        string fullWire = "PANEBEACON1\npanel\tAGY\t1\npanel\tCodex\t1\n"
+        string fullWire = "AGENTCAPSULE1\npanel\tAGY\t1\npanel\tCodex\t1\n"
                         + "event\tAGY\t12345678\treply\t1798180000\n"
                         + "ready\tAGY\t1\tok\n"
                         + "ready\tCodex\t0\tlayer2\n"
@@ -151,8 +151,8 @@ static class SourceTests {
         Check(vs.Tokens != null && vs.Tokens.Days[7].C == 560, "same:<tag> cache reuse");
 
         // 5. Journal & Prefs round-trips
-        string tmpTsv = Path.Combine(Path.GetTempPath(), "pb-journal-" + Guid.NewGuid().ToString("N") + ".tsv");
-        string tmpPrefs = Path.Combine(Path.GetTempPath(), "pb-prefs-" + Guid.NewGuid().ToString("N") + ".ini");
+        string tmpTsv = Path.Combine(Path.GetTempPath(), "ac-journal-" + Guid.NewGuid().ToString("N") + ".tsv");
+        string tmpPrefs = Path.Combine(Path.GetTempPath(), "ac-prefs-" + Guid.NewGuid().ToString("N") + ".ini");
         try {
             var j = new Journal(tmpTsv);
             j.Update(vf.Tokens);
@@ -198,7 +198,7 @@ static class SourceTests {
             }
         }
 
-        Console.WriteLine("PASS all PaneBeacon Windows source, protocol, journal, prefs, tray icon, and safety tests");
+        Console.WriteLine("PASS all AgentCapsule Windows source, protocol, journal, prefs, tray icon, and safety tests");
         return 0;
     }
 }

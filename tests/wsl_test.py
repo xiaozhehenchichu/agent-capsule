@@ -1,4 +1,4 @@
-"""Isolated WSL tests for PaneBeacon. Run with: /usr/bin/python3 -I -B tests/wsl_test.py"""
+"""Isolated WSL tests for AgentCapsule. Run with: /usr/bin/python3 -I -B tests/wsl_test.py"""
 import hashlib
 import importlib.util
 import json
@@ -26,12 +26,12 @@ def exercise(tmp: Path) -> None:
     sockets.mkdir(mode=0o700)
     local = home / ".local"
     tools = local / "bin"
-    hub = tools / "pane-beacon"
-    tok_bin = tools / "pane-beacon-tokens"
-    home_py = local / "lib/pane-beacon/home.py"
-    status_py = local / "lib/pane-beacon/status.py"
-    bridge_py = local / "lib/pane-beacon/bridge.py"
-    state = local / "state/pane-beacon"
+    hub = tools / "agent-capsule"
+    tok_bin = tools / "agent-capsule-tokens"
+    home_py = local / "lib/agent-capsule/home.py"
+    status_py = local / "lib/agent-capsule/status.py"
+    bridge_py = local / "lib/agent-capsule/bridge.py"
+    state = local / "state/agent-capsule"
     sock_name = f"pbtest-{os.getpid()}"
     env = dict(
         HOME=str(home),
@@ -41,7 +41,7 @@ def exercise(tmp: Path) -> None:
         SHELL="/bin/bash",
         TERM="xterm-256color",
         TMUX_TMPDIR=str(sockets),
-        PANE_BEACON_SOCKET=sock_name,
+        AGENT_CAPSULE_SOCKET=sock_name,
         XDG_CONFIG_HOME=str(home / ".config"),
         PYTHONDONTWRITEBYTECODE="1",
     )
@@ -75,13 +75,13 @@ def exercise(tmp: Path) -> None:
         return run("/usr/bin/python3", "-I", "-B", ROOT / "install.py", action, ok=ok)
 
     # 1. Syntax checks
-    run("/bin/bash", "-n", ROOT / "files/bin/pane-beacon")
+    run("/bin/bash", "-n", ROOT / "files/bin/agent-capsule")
     for pyf in [
         ROOT / "install.py",
-        ROOT / "files/bin/pane-beacon-tokens",
-        ROOT / "files/lib/pane-beacon/home.py",
-        ROOT / "files/lib/pane-beacon/status.py",
-        ROOT / "files/lib/pane-beacon/bridge.py",
+        ROOT / "files/bin/agent-capsule-tokens",
+        ROOT / "files/lib/agent-capsule/home.py",
+        ROOT / "files/lib/agent-capsule/status.py",
+        ROOT / "files/lib/agent-capsule/bridge.py",
     ]:
         compile(pyf.read_bytes(), str(pyf), "exec")
     print("PASS syntax checks")
@@ -92,8 +92,8 @@ def exercise(tmp: Path) -> None:
     send_boot = extract_const(source_cs, "SendBootstrap")
     selected = tmp / "selected home"
     for rel, body in (
-        (".local/lib/pane-beacon/bridge.py", "import sys\nprint('BRIDGE_OK', sys.argv[1:])\n"),
-        (".local/lib/pane-beacon/status.py", "import sys\nprint('STATUS_OK', sys.argv[1:])\n"),
+        (".local/lib/agent-capsule/bridge.py", "import sys\nprint('BRIDGE_OK', sys.argv[1:])\n"),
+        (".local/lib/agent-capsule/status.py", "import sys\nprint('STATUS_OK', sys.argv[1:])\n"),
     ):
         fp = selected / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
@@ -122,8 +122,8 @@ def exercise(tmp: Path) -> None:
     install("install")
     install("install")
     assert state.stat().st_mode & 0o777 == 0o700
-    assert "pane-beacon" in run(hub, "--help")
-    assert "PaneBeacon" in run(hub, "--preview")
+    assert "agent-capsule" in run(hub, "--help")
+    assert "AgentCapsule" in run(hub, "--preview")
     project = home / "work/Sample Space"
     project.mkdir()
     assert run(hub, "--list").strip() == project.name
@@ -138,7 +138,7 @@ def exercise(tmp: Path) -> None:
     try:
         out = run(hub, "--detached", project)
         sess = out.strip().split("session=", 1)[1]
-        assert re.fullmatch(r"PB-[0-9a-f]{16}", sess)
+        assert re.fullmatch(r"AC-[0-9a-f]{16}", sess)
         wins = [x.strip() for x in tmux("list-windows", "-t", f"={sess}", "-F", "#{window_name}").stdout.splitlines() if x.strip()]
         assert "Home" in wins and "Tokens" in wins and "AGY" not in wins and "Codex" not in wins, wins
         # Wait for Home to render [按需启动], then press Enter on AGY
@@ -169,7 +169,7 @@ def exercise(tmp: Path) -> None:
     old_key = hashlib.sha256(b"old-work").hexdigest()[:16]
     (state / f"AGY-{old_key}.json").write_text(json.dumps({"boot": "old-boot", "state": "working", "ts": int(time.time()) - 30}))
     snap = run("/usr/bin/python3", "-I", "-B", status_py, "snapshot")
-    assert snap.startswith("PANEBEACON1\n")
+    assert snap.startswith("AGENTCAPSULE1\n")
     assert old_key[:8] not in snap
     assert "\treply\t" in snap
 
@@ -229,7 +229,7 @@ finally:
         encoding="utf-8",
     )
     try:
-        tmux("new-session", "-d", "-x", "100", "-y", "24", "-s", "PB-1111111111111111", "-n", "AGY", "bash", "-c", f"exec -a agy /usr/bin/python3 {mock_py}")
+        tmux("new-session", "-d", "-x", "100", "-y", "24", "-s", "AC-1111111111111111", "-n", "AGY", "bash", "-c", f"exec -a agy /usr/bin/python3 {mock_py}")
         s_txt = ""
         for _ in range(30):
             s_txt = run("/usr/bin/python3", "-I", "-B", status_py, "snapshot")
@@ -251,8 +251,8 @@ finally:
             time.sleep(0.05)
         else:
             raise AssertionError("mock events missing")
-        tmux("send-keys", "-t", "=PB-1111111111111111:AGY", "-l", "--", "__L2__")
-        tmux("send-keys", "-t", "=PB-1111111111111111:AGY", "Enter")
+        tmux("send-keys", "-t", "=AC-1111111111111111:AGY", "-l", "--", "__L2__")
+        tmux("send-keys", "-t", "=AC-1111111111111111:AGY", "Enter")
         for _ in range(20):
             if "ready\tAGY\t0\tlayer2" in run("/usr/bin/python3", "-I", "-B", status_py, "snapshot"):
                 break
@@ -263,7 +263,7 @@ finally:
     finally:
         tmux("kill-server")
 
-    # 7. pane-beacon-tokens & bridge.py same:<tag> sync
+    # 7. agent-capsule-tokens & bridge.py same:<tag> sync
     run(tok_bin, "--agy-statusline", data=json.dumps({
         "session_id": "t-agy-1", "model": "Gemini",
         "workspace": {"current_dir": str(project)},
@@ -276,7 +276,7 @@ finally:
     b2 = run("/usr/bin/python3", "-I", "-B", bridge_py, tag)
     usage2 = next(ln for ln in b2.splitlines() if ln.startswith("usage\t")).split("\t")
     assert usage2[3] == f"same:{tag}"
-    print("PASS pane-beacon-tokens and bridge.py same:<tag> sync")
+    print("PASS agent-capsule-tokens and bridge.py same:<tag> sync")
 
     # 8. Rollback cleanly removes installed scripts
     install("rollback")
@@ -286,7 +286,7 @@ finally:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="pane-beacon-test-") as td:
+    with tempfile.TemporaryDirectory(prefix="agent-capsule-test-") as td:
         exercise(Path(td))
     print("ALL WSL TESTS PASSED")
     return 0

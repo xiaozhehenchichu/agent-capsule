@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" Codex",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" Codex",
             "timeout": 2
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" Codex",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" Codex",
             "timeout": 2
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" Codex",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" Codex",
             "timeout": 2
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" Codex",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" Codex",
             "timeout": 2
           }
         ]

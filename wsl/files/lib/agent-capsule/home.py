@@ -59,13 +59,13 @@ def fmt_tok(val):
 
 
 def ledger_dir():
-    override = os.environ.get("PANE_BEACON_STATE_DIR", "").strip()
+    override = os.environ.get("AGENT_CAPSULE_STATE_DIR", "").strip()
     if override:
         return pathlib.Path(override)
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
     if xdg:
-        return pathlib.Path(xdg) / "pane-beacon"
-    return pathlib.Path.home() / ".local" / "state" / "pane-beacon"
+        return pathlib.Path(xdg) / "agent-capsule"
+    return pathlib.Path.home() / ".local" / "state" / "agent-capsule"
 
 
 def ledger_stamp(d):
@@ -127,7 +127,7 @@ def main(scr):
     if not re.fullmatch(r"%\d+", PANE):
         return
     session = tmux("display-message", "-p", "-t", PANE, "#{session_name}").stdout.strip()
-    if not re.fullmatch(r"PB-[a-f0-9]{16}", session):
+    if not re.fullmatch(r"AC-[a-f0-9]{16}", session):
         return
     scr.keypad(True)
     curses.noecho()
@@ -187,8 +187,8 @@ def main(scr):
         if name in open_windows():
             return True
         tmux_env = os.environ.get("TMUX", "")
-        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "pane-beacon"
-        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "pane-beacon")
+        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "agent-capsule"
+        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "agent-capsule")
         try:
             r = subprocess.run(
                 [legacy, "--ensure-window", sock, session, name, str(here)],
@@ -213,8 +213,8 @@ def main(scr):
             return ""
         pane_id, in_mode = info.split("|", 1)
         tmux_env = os.environ.get("TMUX", "")
-        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "pane-beacon"
-        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "pane-beacon")
+        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "agent-capsule"
+        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "agent-capsule")
         try:
             subprocess.run(
                 [legacy, "--ctrl-n", sock, session, name, pane_id, in_mode],
@@ -239,7 +239,7 @@ def main(scr):
             except curses.error:
                 pass
 
-        line(0, "PaneBeacon  /  工作台", title)
+        line(0, "AgentCapsule  /  工作台", title)
         if rows > 9:
             line(1, "项目  " + short, curses.A_DIM)
         if rows > 11:
@@ -329,7 +329,7 @@ def main(scr):
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] == ["--preview"]:
-        print("PaneBeacon")
+        print("AgentCapsule")
         for _name, _desc in ITEMS:
             print(_name, _desc)
     else:

@@ -1,19 +1,19 @@
-# PaneBeacon 的安全与信任边界
+# AgentCapsule 的安全与信任边界
 
 ## Windows 侧
 
-请将 `PaneBeacon.exe` 与 `source.conf` 放在仅本人可写的本地目录，并仅指向本人信任的 WSL 发行版与普通用户（禁止 `root`）。
+请将 `AgentCapsule.exe` 与 `source.conf` 放在仅本人可写的本地目录，并仅指向本人信任的 WSL 发行版与普通用户（禁止 `root`）。
 
 - **来源校验**：`source.conf` 仅接受 `distribution=` 与 `user=` 两行（<= 256 字节、拒绝符号链接、空格与命令元字符）。缺失或无效时不执行任何 `wsl.exe` 调用。
 - **防冷启动**：查询快照与发送操作前都会先执行 `wsl.exe --list --running --quiet`；目标发行版未运行时直接返回离线，绝不冷启动 WSL。
-- **固定引导代码**：通过显式 `--distribution` / `--user` 参数运行隔离模式 Python（`-I -B`），校验 Linux 用户名、UID、非符号链接主目录及脚本归属后，分别调用 `~/.local/lib/pane-beacon/bridge.py`（只读快照与 Token 统计）或 `~/.local/lib/pane-beacon/status.py send`（仅在用户主动点击选项或回车发送时调用）。
-- **零弹窗**：源码不包含 `ShowBalloonTip` 或 `MessageBox`，所有状态与发送结果均在胶囊内静默展示。
+- **固定引导代码**：通过显式 `--distribution` / `--user` 参数运行隔离模式 Python（`-I -B`），校验 Linux 用户名、UID、非符号链接主目录及脚本归属后，分别调用 `~/.local/lib/agent-capsule/bridge.py`（只读快照与 Token 统计）或 `~/.local/lib/agent-capsule/status.py send`（仅在用户主动点击选项或回车发送时调用）。
+- **零弹窗**：源码不包含系统托盘气泡通知或模态对话框调用，所有状态与发送结果均在胶囊内静默展示。
 
-## 快照协议（`PANEBEACON1`）
+## 快照协议（`AGENTCAPSULE1`）
 
 快照由制表符分隔的文本行组成：
 
-1. 首行 `PANEBEACON1`。
+1. 首行 `AGENTCAPSULE1`。
 2. 两行 `panel`（`AGY` / `Codex` 面板开关 `0`/`1`）。
 3. 零至八行 `event`（工具名、8 位十六进制关联片段、状态枚举、Unix 秒数）。
 4. 可选的 `ready`（`ok` / `layer2` / `welcome`）及内存解析的底部交互区 `prompt` / `opt` 行。
@@ -30,7 +30,7 @@
 
 ## 隐私与本地数据
 
-- 状态文件（`~/.local/state/pane-beacon/*.json`）仅存 `{boot, state, ts}`，不保存对话正文。
+- 状态文件（`~/.local/state/agent-capsule/*.json`）仅存 `{boot, state, ts}`，不保存对话正文。
 - Token 账本仅统计数值字段（输入、输出、缓存读/写与耗时）；读取 Codex `state_5.sqlite` 时启用 `mode=ro`、`pragma query_only=on`、`trusted_schema=off` 及 SQLite authorizer 白名单，绝不读取任何文本列。
 - 终端底部交互区仅在内存中用于识别当前待选项，绝不落盘。
 

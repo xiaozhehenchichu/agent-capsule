@@ -27,7 +27,7 @@ def regular(p):
 
 
 def codex_total(home):
-    # Native counter is independent of the AI Hub ledger. No text columns.
+    # Native counter is independent of the AgentCapsule ledger. No text columns.
     path = home / '.codex/state_5.sqlite'
     if path.resolve() != path or not regular(path):
         return '-'
@@ -113,19 +113,19 @@ def snapshot(home, previous):
     buf = io.StringIO()
     try:
         with redirect_stdout(buf):
-            runpy.run_path(str(home / '.local/lib/pane-beacon/status.py'))['snapshot']()
+            runpy.run_path(str(home / '.local/lib/agent-capsule/status.py'))['snapshot']()
         print(buf.getvalue(), end='')
     except Exception:
-        print('PANEBEACON1\nunavailable')
+        print('AGENTCAPSULE1\nunavailable')
     today = dt.datetime.now().astimezone().date()
     try:
         native = codex_total(home)
     except Exception:
         native = '!'
     try:
-        folder = os.getenv('PANE_BEACON_STATE_DIR', '').strip()
+        folder = os.getenv('AGENT_CAPSULE_STATE_DIR', '').strip()
         base = Path(os.getenv('XDG_STATE_HOME', '').strip() or home / '.local/state')
-        directory = Path(folder) if folder else base / 'pane-beacon'
+        directory = Path(folder) if folder else base / 'agent-capsule'
         directory.relative_to(home)
         hub = ledger(directory, today, previous)
     except Exception:

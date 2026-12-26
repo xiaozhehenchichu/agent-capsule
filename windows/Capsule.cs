@@ -13,10 +13,10 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 static partial class Capsule {
-    const string MutexName = @"Local\PaneBeaconTokens1";
-    const string WakeEventName = @"Local\PaneBeaconWake1";
+    const string MutexName = @"Local\AgentCapsuleTokens1";
+    const string WakeEventName = @"Local\AgentCapsuleWake1";
     const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string RunRegName = "PaneBeacon";
+    const string RunRegName = "AgentCapsule";
     const int PollIntervalMs = 3000;
 
     static readonly Color Surface = Color.FromArgb(24, 27, 36);
@@ -576,7 +576,7 @@ static partial class Capsule {
             baseAppIcon = LoadBaseAppIcon();
             baseAppBitmap = baseAppIcon.ToBitmap();
 
-            Text = "PaneBeacon";
+            Text = "AgentCapsule";
             Icon = baseAppIcon;
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
@@ -713,7 +713,7 @@ static partial class Capsule {
             tray = new NotifyIcon {
                 Visible = true,
                 ContextMenuStrip = menu,
-                Text = SafeTrayText("PaneBeacon · 未配置 source.conf")
+                Text = SafeTrayText("AgentCapsule · 未配置 source.conf")
             };
             UpdateTrayIcon("offline");
             tray.MouseClick += delegate(object sender, MouseEventArgs me) {
@@ -1516,14 +1516,14 @@ static partial class Capsule {
                         + ToolTipLine("Codex") + tokLine
                         + "\n左键展开 · 拖动吸附 · 右键菜单";
             if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);
-            AccessibleName = "PaneBeacon，" + connection + "，" + ToolTipLine("AGY") + "，" + ToolTipLine("Codex");
+            AccessibleName = "AgentCapsule，" + connection + "，" + ToolTipLine("AGY") + "，" + ToolTipLine("Codex");
 
             if (tray != null) {
                 UpdateTrayIcon(AggregateTrayState(current));
                 string shortTok = (usage != null && !usage.HubError) ? (" · 今日 " + ShortNum(usage.Days[0].Total)) : "";
                 string traySummary = source == null
-                    ? "PaneBeacon · 未配置 source.conf"
-                    : ("PaneBeacon · AGY " + CompactStatusText("AGY") + " / Codex " + CompactStatusText("Codex") + shortTok);
+                    ? "AgentCapsule · 未配置 source.conf"
+                    : ("AgentCapsule · AGY " + CompactStatusText("AGY") + " / Codex " + CompactStatusText("Codex") + shortTok);
                 tray.Text = SafeTrayText(traySummary);
             }
         }

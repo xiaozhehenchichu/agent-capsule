@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 184" width="880" height="184" role="img" aria-labelledby="title desc" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC, sans-serif">
-  <title id="title">PaneBeacon 的本地状态流</title>
+  <title id="title">AgentCapsule 的本地状态流</title>
   <desc id="desc">在 WSL 里操作 AGY 和 Codex。Windows 零弹窗读取本地状态快照。图中执行中和已完成均为示例。</desc>
   <rect width="880" height="184" rx="16" fill="#101722"/>
   <g fill="#bdcadb" font-size="15" font-weight="600">
@@ -11,7 +11,7 @@
     <path d="M48 88h228"/>
     <path d="M62 68l5 5-5 5m9 0h6" stroke="#91cffb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="88" y="78" font-family="Consolas, monospace" font-size="16" fill="#dfebfa">pane-beacon</text>
+  <text x="88" y="78" font-family="Consolas, monospace" font-size="16" fill="#dfebfa">agent-capsule</text>
   <rect x="58" y="94" width="208" height="25" rx="5" fill="#2c4055"/>
   <path d="M66 102l5 5-5 5" stroke="#92dbff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
   <g font-size="16" font-weight="600" fill="#edf3fa">

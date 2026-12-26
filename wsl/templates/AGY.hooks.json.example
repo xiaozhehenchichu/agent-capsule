@@ -1,17 +1,17 @@
 {
-  "pane-beacon": {
+  "agent-capsule": {
     "enabled": false,
     "PreInvocation": [
       {
         "type": "command",
-        "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" AGY",
+        "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" AGY",
         "timeout": 2
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/pane-beacon/status.py\" AGY",
+        "command": "/usr/bin/python3 -I -B \"$HOME/.local/lib/agent-capsule/status.py\" AGY",
         "timeout": 2
       }
     ]

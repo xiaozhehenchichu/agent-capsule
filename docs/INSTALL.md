@@ -12,11 +12,11 @@
 ```
 
 安装内容：
-- `~/.local/bin/pane-beacon`：按需工作台入口（`PANE_BEACON_EAGER_AGENTS=0` 默认懒启动，设为 `1` 可预启动 `AGY` / `Codex`）
-- `~/.local/bin/pane-beacon-tokens`：Token 记账与统计插件
-- `~/.local/lib/pane-beacon/home.py`：单列 `Home` 面板（含实时 Token 条与按需启动）
-- `~/.local/lib/pane-beacon/status.py`：状态钩子、防误触待选项识别与安全 `send`
-- `~/.local/lib/pane-beacon/bridge.py`：供 Windows 读取的只读桥接器
+- `~/.local/bin/agent-capsule`：按需工作台入口（`AGENT_CAPSULE_EAGER_AGENTS=0` 默认懒启动，设为 `1` 可预启动 `AGY` / `Codex`）
+- `~/.local/bin/agent-capsule-tokens`：Token 记账与统计插件
+- `~/.local/lib/agent-capsule/home.py`：单列 `Home` 面板（含实时 Token 条与按需启动）
+- `~/.local/lib/agent-capsule/status.py`：状态钩子、防误触待选项识别与安全 `send`
+- `~/.local/lib/agent-capsule/bridge.py`：供 Windows 读取的只读桥接器
 
 ### 状态钩子
 
@@ -37,13 +37,13 @@
    user=your_linux_user
    ```
 
-3. 双击运行 `windows\bin\PaneBeacon.exe`：
+3. 双击运行 `windows\bin\AgentCapsule.exe`：
    - 单击胶囊展开/收起，拖动自动吸附边缘，右键菜单可切换开机自启、置顶、隐藏到托盘、重置位置或退出。
    - 展开面板可查看 AGY / Codex 实时状态、Token 统计（今日 / 近 7 天 / 累计 / 每日明细）、可点击待选项与简短回复栏。
 
 ## 回退
 
-1. 右键退出 `PaneBeacon.exe`。
+1. 右键退出 `AgentCapsule.exe`。
 2. 在 WSL 仓库根目录运行：
 
 ```bash

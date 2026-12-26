@@ -76,7 +76,7 @@ static partial class Capsule {
             "u.pw_uid!=0 and u.pw_name==sys.argv[1] and os.geteuid()==u.pw_uid or sys.exit(2); " +
             "h=pathlib.Path(u.pw_dir); " +
             "h.is_absolute() and h.resolve()==h and h.stat().st_uid==u.pw_uid or sys.exit(2); " +
-            "p=h/'.local/lib/pane-beacon/bridge.py'; " +
+            "p=h/'.local/lib/agent-capsule/bridge.py'; " +
             "p.resolve()==p and p.stat().st_uid==u.pw_uid or sys.exit(2); " +
             "os.environ.clear(); os.environ.update(HOME=str(h),PATH='/usr/bin:/bin',LANG='C.UTF-8'); " +
             "sys.argv=[str(p)]+sys.argv[2:]; runpy.run_path(str(p),run_name='__main__')";
@@ -87,7 +87,7 @@ static partial class Capsule {
             "u.pw_uid!=0 and u.pw_name==sys.argv[1] and os.geteuid()==u.pw_uid or sys.exit(2); " +
             "h=pathlib.Path(u.pw_dir); " +
             "h.is_absolute() and h.resolve()==h and h.stat().st_uid==u.pw_uid or sys.exit(2); " +
-            "p=h/'.local/lib/pane-beacon/status.py'; " +
+            "p=h/'.local/lib/agent-capsule/status.py'; " +
             "p.resolve()==p and p.stat().st_uid==u.pw_uid or sys.exit(2); " +
             "os.environ.clear(); os.environ.update(HOME=str(h),PATH='/usr/bin:/bin',LANG='C.UTF-8'); " +
             "sys.argv=[str(p),'send']; runpy.run_path(str(p),run_name='__main__')";
@@ -666,7 +666,7 @@ static partial class Capsule {
     }
 
     internal static string SafeTrayText(string raw) {
-        if (string.IsNullOrEmpty(raw)) return "PaneBeacon";
+        if (string.IsNullOrEmpty(raw)) return "AgentCapsule";
         if (raw.Length <= 63) return raw;
         return raw.Substring(0, 62) + "…";
     }
@@ -704,7 +704,7 @@ static partial class Capsule {
     internal static View Parse(string wire, Usage cache) {
         if (wire == null || wire.Length > 16384) throw new FormatException("bad length");
         string[] lines = wire.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        if (lines.Length == 0 || lines[0].Trim('\uFEFF') != "PANEBEACON1") throw new FormatException("bad header");
+        if (lines.Length == 0 || lines[0].Trim('\uFEFF') != "AGENTCAPSULE1") throw new FormatException("bad header");
         var view = new View();
         for (int i = 1; i < lines.Length; i++) {
             string line = lines[i];

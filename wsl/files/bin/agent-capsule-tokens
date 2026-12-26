@@ -1,14 +1,14 @@
 #!/usr/bin/python3 -S
 """
-PaneBeacon local token usage plugin, recorder, CLI summary, and curses dashboard.
+AgentCapsule local token usage plugin, recorder, CLI summary, and curses dashboard.
 
 Modes:
   --agy-statusline   AGY official `statusLine` command plugin (stdin JSON -> single line stdout)
   --codex-mcp        Codex 0.179.0 official stdio MCP statusline provider
-  --tui              Interactive curses dashboard for PaneBeacon `Tokens` tmux window
+  --tui              Interactive curses dashboard for AgentCapsule `Tokens` tmux window
   --sync             Sync non-text Codex SQLite counters into local ledger
   --tmux-status      Compact single-line live counter for tmux status bar
-  --check-capsule    Read-only compatibility check for PaneBeacon.exe bridge & wiring
+  --check-capsule    Read-only compatibility check for AgentCapsule.exe bridge & wiring
   --summary [flags]  CLI summary/JSON/CSV report (default mode)
 
 Security & privacy:
@@ -34,11 +34,11 @@ MAX_SESSIONS_BYTES = 16 * 1024**2
 _LAST_WRITTEN_SIG: dict[tuple[str, str], tuple[tuple[Any, ...], int, int]] = {}
 
 
-MCP_URI = "ui://pane-beacon-tokens/footer"
+MCP_URI = "ui://agent-capsule-tokens/footer"
 MCP_TOOL = {
     "name": "token_statusline",
-    "title": "PaneBeacon Token Statusline",
-    "description": "Display live token usage and record local token ledger for PaneBeacon.",
+    "title": "AgentCapsule Token Statusline",
+    "description": "Display live token usage and record local token ledger for AgentCapsule.",
     "inputSchema": {"type": "object", "properties": {}},
     "_meta": {
         "openai/ui": {
@@ -49,13 +49,13 @@ MCP_TOOL = {
 
 
 def resolve_state_dir() -> pathlib.Path:
-    override = os.environ.get("PANE_BEACON_STATE_DIR", "").strip()
+    override = os.environ.get("AGENT_CAPSULE_STATE_DIR", "").strip()
     if override:
         return pathlib.Path(override)
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
     if xdg:
-        return pathlib.Path(xdg) / "pane-beacon"
-    return pathlib.Path.home() / ".local" / "state" / "pane-beacon"
+        return pathlib.Path(xdg) / "agent-capsule"
+    return pathlib.Path.home() / ".local" / "state" / "agent-capsule"
 
 
 def state_dir() -> pathlib.Path:
@@ -370,11 +370,11 @@ def record_usage(rec: dict[str, Any]) -> dict[str, Any] | None:
     Upsert a session entry into token-sessions.json with compaction-safe per-step
     AGY accumulation and monotonic Codex tracking. Skip rewriting when nothing
     changed (both in-process and lock-free cross-process pre-check) so
-    PaneBeacon's mtime/inode cache hits and lock contention stays minimal.
+    AgentCapsule's mtime/inode cache hits and lock contention stays minimal.
     Append a compact delta row to token-events.jsonl only when a counter increases.
     Returns the persisted session entry dict (or None when skipped/disabled).
     """
-    if os.environ.get("PANE_BEACON_TOKENS", "1").strip() == "0":
+    if os.environ.get("AGENT_CAPSULE_TOKENS", "1").strip() == "0":
         return None
     tool = rec.get("tool", "")
     sid = sanitize_text(rec.get("session_id") or "unknown", 120) or "unknown"
@@ -607,9 +607,9 @@ def sync_codex_sqlite(force: bool = False) -> dict[str, Any]:
     tokens_used, created_at, updated_at, model). Guarded by SQLite/WAL mtime
     stamp cache so idle calls finish in <0.2ms without opening SQLite or locks.
     """
-    if os.environ.get("PANE_BEACON_TOKENS", "1").strip() == "0":
+    if os.environ.get("AGENT_CAPSULE_TOKENS", "1").strip() == "0":
         return {"synced": 0, "skipped": True, "reason": "disabled"}
-    if os.environ.get("PANE_BEACON_SYNC_CODEX_SQLITE", "1").strip() == "0":
+    if os.environ.get("AGENT_CAPSULE_SYNC_CODEX_SQLITE", "1").strip() == "0":
         return {"synced": 0, "skipped": True, "reason": "sqlite_sync_disabled"}
 
     codex_home_env = os.environ.get("CODEX_HOME", "").strip()
@@ -1070,7 +1070,7 @@ def mcp_respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
         return {
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": "pane-beacon-tokens", "version": "1.0.0"},
+            "serverInfo": {"name": "agent-capsule-tokens", "version": "1.0.0"},
         }
     if method == "ping":
         return {}
@@ -1460,7 +1460,7 @@ def _seconds_since_iso(ts_str: str) -> float | None:
 def mode_sync(argv: list[str]) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(prog="pane-beacon-tokens --sync", description="Sync non-text Codex SQLite counters into local ledger.")
+    parser = argparse.ArgumentParser(prog="agent-capsule-tokens --sync", description="Sync non-text Codex SQLite counters into local ledger.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
     args = parser.parse_args(argv)
     res = sync_codex_sqlite(force=True)
@@ -1490,7 +1490,7 @@ def mode_summary(argv: list[str]) -> int:
     import argparse
     import csv
 
-    parser = argparse.ArgumentParser(prog="pane-beacon-tokens --summary", description="Show PaneBeacon local token usage records.")
+    parser = argparse.ArgumentParser(prog="agent-capsule-tokens --summary", description="Show AgentCapsule local token usage records.")
     parser.add_argument("--days", type=int, default=0, help="Only include last N days (1=today, 0=all).")
     parser.add_argument("--tool", choices=("agy", "codex"), default=None, help="Filter by tool.")
     parser.add_argument("--project", default=None, help="Filter by project name.")
@@ -1542,7 +1542,7 @@ def mode_summary(argv: list[str]) -> int:
 
     tot = summary["totals"]
     range_label = "全部" if not summary["days"] else ("今日" if summary["days"] == 1 else f"近 {summary['days']} 天")
-    print(f"PaneBeacon Token 统计 ({range_label})  记录目录: {summary['state_dir']}")
+    print(f"AgentCapsule Token 统计 ({range_label})  记录目录: {summary['state_dir']}")
     print(
         f"累计总览: 今日 {fmt_tok(overview['today']['total_tokens'])} ({overview['today']['total_tokens']}) "
         f"| 近7天 {fmt_tok(overview['days_7']['total_tokens'])} ({overview['days_7']['total_tokens']}) "
@@ -1642,7 +1642,7 @@ def tui_main(scr: Any) -> None:
     session = ""
     if re.fullmatch(r"%\d+", pane):
         cand = tmux_cmd("display-message", "-p", "-t", pane, "#{session_name}").stdout.strip()
-        if re.fullmatch(r"PB-[a-f0-9]{16}", cand):
+        if re.fullmatch(r"AC-[a-f0-9]{16}", cand):
             session = cand
 
     cur_project = derive_project(os.getcwd())
@@ -1712,7 +1712,7 @@ def tui_main(scr: Any) -> None:
         age = _seconds_since_iso(ov["last_event_ts"])
         live_tag = "● 实时" if (age is not None and age <= 30.0) else now_local().strftime("%H:%M:%S")
 
-        put(0, 1, f"PaneBeacon  /  Token 消耗统计与记录   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
+        put(0, 1, f"AgentCapsule  /  Token 消耗统计与记录   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
         put(
             2, 1,
             f"今日 {fmt_tok(ov['today']['total_tokens'])}  ·  近7天 {fmt_tok(ov['days_7']['total_tokens'])}  ·  "
@@ -1883,8 +1883,8 @@ def mode_check_capsule(argv: list[str]) -> int:
     import tomllib
 
     parser = argparse.ArgumentParser(
-        prog="pane-beacon-tokens --check-capsule",
-        description="Read-only compatibility check for PaneBeacon.exe bridge and global wiring.",
+        prog="agent-capsule-tokens --check-capsule",
+        description="Read-only compatibility check for AgentCapsule.exe bridge and global wiring.",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
     args = parser.parse_args(argv)
@@ -2007,18 +2007,18 @@ def mode_check_capsule(argv: list[str]) -> int:
     try:
         data = json.loads(agy_settings_path.read_text(encoding="utf-8"))
         sl = data.get("statusLine") if isinstance(data, dict) else None
-        if isinstance(sl, dict) and sl.get("type") == "command" and "pane-beacon-tokens --agy-statusline" in str(sl.get("command", "")):
+        if isinstance(sl, dict) and sl.get("type") == "command" and "agent-capsule-tokens --agy-statusline" in str(sl.get("command", "")):
             agy_ok = True
             agy_detail = str(sl.get("command"))
         else:
-            agy_detail = "statusLine not wired to pane-beacon-tokens --agy-statusline"
+            agy_detail = "statusLine not wired to agent-capsule-tokens --agy-statusline"
     except FileNotFoundError:
         agy_detail = f"missing: {agy_settings_path}"
     except Exception as exc:
         agy_detail = f"{type(exc).__name__}: {exc}"
     record_check("agy_statusline", agy_ok, agy_detail)
 
-    # 5. Codex global config.toml wiring (only inspects mcp_servers.pane_beacon_tokens and tui.status_line_provider)
+    # 5. Codex global config.toml wiring (only inspects mcp_servers.agent_capsule_tokens and tui.status_line_provider)
     codex_home_env = os.environ.get("CODEX_HOME", "").strip()
     codex_cfg_path = (pathlib.Path(codex_home_env) if codex_home_env else home / ".codex") / "config.toml"
     codex_ok = False
@@ -2026,7 +2026,7 @@ def mode_check_capsule(argv: list[str]) -> int:
     try:
         cfg = tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
         mcp = cfg.get("mcp_servers", {}) if isinstance(cfg.get("mcp_servers"), dict) else {}
-        srv = mcp.get("pane_beacon_tokens") if isinstance(mcp.get("pane_beacon_tokens"), dict) else None
+        srv = mcp.get("agent_capsule_tokens") if isinstance(mcp.get("agent_capsule_tokens"), dict) else None
         tui = cfg.get("tui", {}) if isinstance(cfg.get("tui"), dict) else {}
         prov = tui.get("status_line_provider")
         srv_args = srv.get("args") if isinstance(srv, dict) else None
@@ -2035,16 +2035,16 @@ def mode_check_capsule(argv: list[str]) -> int:
             and bool(str(srv.get("command", "")).strip())
             and isinstance(srv_args, list)
             and "--codex-mcp" in srv_args
-            and any("pane-beacon-tokens" in str(a) for a in srv_args)
+            and any("agent-capsule-tokens" in str(a) for a in srv_args)
         )
-        prov_ok = prov == {"server": "pane_beacon_tokens", "tool": "token_statusline"}
+        prov_ok = prov == {"server": "agent_capsule_tokens", "tool": "token_statusline"}
         if srv_ok and prov_ok:
             codex_ok = True
-            codex_detail = "mcp_servers.pane_beacon_tokens + tui.status_line_provider"
+            codex_detail = "mcp_servers.agent_capsule_tokens + tui.status_line_provider"
         else:
             parts = []
             if not srv_ok:
-                parts.append("mcp_servers.pane_beacon_tokens missing/invalid")
+                parts.append("mcp_servers.agent_capsule_tokens missing/invalid")
             if not prov_ok:
                 parts.append("tui.status_line_provider missing/invalid")
             codex_detail = "; ".join(parts)
@@ -2054,8 +2054,8 @@ def mode_check_capsule(argv: list[str]) -> int:
         codex_detail = f"{type(exc).__name__}: {exc}"
     record_check("codex_statusline_mcp", codex_ok, codex_detail)
 
-    # 6. Existing PaneBeacon status.py helper
-    status_py = home / ".local" / "lib" / "pane-beacon" / "status.py"
+    # 6. Existing AgentCapsule status.py helper
+    status_py = home / ".local" / "lib" / "agent-capsule" / "status.py"
     try:
         sst = status_py.lstat()
         status_ok = stat.S_ISREG(sst.st_mode)
