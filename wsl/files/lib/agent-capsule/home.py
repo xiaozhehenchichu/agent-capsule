@@ -56,6 +56,10 @@ def fmt_tok(val):
         n = max(0, int(val or 0))
     except (TypeError, ValueError):
         return "0"
+    if n >= 1_000_000_000_000:
+        return f"{n / 1_000_000_000_000:.2f}T"
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f}M"
     if n >= 1_000:

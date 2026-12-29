@@ -1,5 +1,6 @@
 """Isolated WSL tests for AgentCapsule. Run with: /usr/bin/python3 -I -B tests/wsl_test.py"""
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -314,7 +315,21 @@ finally:
     b2 = run("/usr/bin/python3", "-I", "-B", bridge_py, tag)
     usage2 = next(ln for ln in b2.splitlines() if ln.startswith("usage\t")).split("\t")
     assert usage2[3] == f"same:{tag}"
-    print("PASS agent-capsule-tokens guards and bridge.py same:<tag> sync")
+    # Verify B/T unit formatting, Chinese scale, and net/cache summary telemetry
+    tok_loader = importlib.machinery.SourceFileLoader("ac_tokens", str(tok_bin))
+    tok_spec = importlib.util.spec_from_loader("ac_tokens", tok_loader)
+    tok_mod = importlib.util.module_from_spec(tok_spec)
+    tok_loader.exec_module(tok_mod)
+    assert tok_mod.fmt_tok(1_000_000_000) == "1.00B"
+    assert tok_mod.fmt_tok(1_500_000_000_000) == "1.50T"
+    assert tok_mod.fmt_cn_scale(184_213_845) == "1.84亿"
+    assert tok_mod.fmt_cn_scale(1_250_000_000) == "12.5亿"
+    assert tok_mod.fmt_cn_scale(528_800) == "52.9万"
+    assert tok_mod.fmt_cn_scale(9_999) == ""
+    summ = json.loads(run(tok_bin, "--summary", "--json", "--no-sync"))
+    assert summ["totals"]["net_tokens"] == 1500, summ["totals"]
+    assert summ["totals"]["cache_hit_pct"] == 0.0, summ["totals"]
+    print("PASS agent-capsule-tokens guards, units, telemetry, and bridge.py same:<tag> sync")
 
     # 8. Rollback cleanly removes installed scripts
     install("rollback")

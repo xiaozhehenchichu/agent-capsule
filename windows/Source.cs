@@ -213,6 +213,12 @@ static partial class Capsule {
         public long? Total {
             get { return Plus(A, C); }
         }
+        public long? Net {
+            get { return Plus(Plus(AIn, AOut), Plus(CIn, COut)); }
+        }
+        public long? CacheTotal {
+            get { return Plus(ACache, CCache); }
+        }
 
         public void Add(Day d) {
             if (d == null) return;
@@ -672,6 +678,15 @@ static partial class Capsule {
 
     internal static string ExactNum(long? n) {
         return n.HasValue ? n.Value.ToString("N0", Inv) : "-";
+    }
+
+    internal static string CnScale(long? n) {
+        if (!n.HasValue || n.Value < 10000L) return "";
+        long v = n.Value;
+        if (v < 1000000L) return (v / 10000.0).ToString("0.#", Inv) + "万";
+        if (v < 100000000L) return (v / 10000.0).ToString("0", Inv) + "万";
+        if (v < 1000000000L) return (v / 100000000.0).ToString("0.##", Inv) + "亿 (" + (v / 1000000000.0).ToString("0.##", Inv) + "B)";
+        return (v / 100000000.0).ToString("0.#", Inv) + "亿";
     }
 
     internal static string SafeTrayText(string raw) {

@@ -84,12 +84,75 @@ def fmt_tok(val: Any) -> str:
         return "0"
     if n < 0:
         n = 0
+    if n >= 1_000_000_000_000:
+        return f"{n / 1_000_000_000_000:.2f}T"
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f}M"
     if n >= 1_000:
         s = f"{n / 1_000:.1f}k"
         return s[:-3] + "k" if s.endswith(".0k") else s
     return str(n)
+
+
+def fmt_cn_scale(val: Any) -> str:
+    try:
+        n = int(val or 0)
+    except (TypeError, ValueError):
+        return ""
+    if n < 10_000:
+        return ""
+    if n < 1_000_000:
+        s = f"{n / 10_000:.1f}万"
+        return (s[:-3] + "万") if s.endswith(".0万") else s
+    if n < 100_000_000:
+        return f"{n / 10_000:.0f}万"
+    if n < 1_000_000_000:
+        return f"{n / 100_000_000:.2f}亿"
+    return f"{n / 100_000_000:.1f}亿"
+
+
+def load_agy_titles() -> dict[str, str]:
+    """Read-only lookup of AGY conversation titles (never writes to DB or ledger)."""
+    import sqlite3
+
+    db = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    st = _regular_owned_stat(db)
+    if st is None or db.resolve() != db:
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.08)
+        conn.execute("pragma query_only=on")
+        conn.execute("pragma trusted_schema=off")
+
+        def authorize(action: int, a: Any, b: Any, db_name: Any, trigger: Any) -> int:
+            if trigger is None and (
+                action == sqlite3.SQLITE_SELECT
+                or (
+                    action == sqlite3.SQLITE_READ
+                    and db_name == "main"
+                    and a == "conversation_summaries"
+                    and b in ("conversation_id", "title")
+                )
+            ):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(authorize)
+        rows = conn.execute(
+            "SELECT conversation_id, title FROM main.conversation_summaries WHERE title != ''"
+        ).fetchall()
+        return {str(cid): sanitize_text(title, 80) for cid, title in rows if cid and title}
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
 
 def fmt_cost(val: Any) -> str:
@@ -1292,6 +1355,9 @@ def compute_summary(
                 by_tool[t]["cost_usd"] += sc
 
     totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"] + totals["cache_read_tokens"] + totals["cache_write_tokens"]
+    totals["net_tokens"] = totals["input_tokens"] + totals["output_tokens"]
+    tot_cache_all = totals["cache_read_tokens"] + totals["cache_write_tokens"]
+    totals["cache_hit_pct"] = round(tot_cache_all * 100.0 / totals["total_tokens"], 1) if totals["total_tokens"] > 0 else 0.0
     totals["cost_usd"] = round(totals["cost_usd"], 6)
     totals["credits"] = round(totals["credits"], 6)
     for t in by_tool:
@@ -1593,11 +1659,13 @@ def mode_summary(argv: list[str]) -> int:
 
     tot = summary["totals"]
     range_label = "全部" if not summary["days"] else ("今日" if summary["days"] == 1 else f"近 {summary['days']} 天")
+    all_cn = fmt_cn_scale(overview["all_time"]["total_tokens"])
+    all_cn_tag = f" ≈{all_cn}" if all_cn else ""
     print(f"AgentCapsule Token 统计 ({range_label})  记录目录: {summary['state_dir']}")
     print(
         f"累计总览: 今日 {fmt_tok(overview['today']['total_tokens'])} ({overview['today']['total_tokens']}) "
         f"| 近7天 {fmt_tok(overview['days_7']['total_tokens'])} ({overview['days_7']['total_tokens']}) "
-        f"| 历史累计 {fmt_tok(overview['all_time']['total_tokens'])} ({overview['all_time']['total_tokens']})"
+        f"| 历史累计 {fmt_tok(overview['all_time']['total_tokens'])}{all_cn_tag} ({overview['all_time']['total_tokens']})"
     )
     if args.tool or args.project:
         print(f"筛选: tool={args.tool or 'all'}  project={args.project or 'all'}")
@@ -1606,7 +1674,8 @@ def mode_summary(argv: list[str]) -> int:
     print(
         f"当前范围: 会话 {tot['sessions_count']} | Input {fmt_tok(tot['input_tokens'])} ({tot['input_tokens']}) "
         f"| Output {fmt_tok(tot['output_tokens'])} ({tot['output_tokens']}) "
-        f"| Cache {fmt_tok(tot_cache)} | 合计 {fmt_tok(tot['total_tokens'])} | 估算费用 {cost_disp}"
+        f"| Cache {fmt_tok(tot_cache)} | 净耗 {fmt_tok(tot['net_tokens'])} | 缓存命中 {tot['cache_hit_pct']:.1f}% "
+        f"| 合计 {fmt_tok(tot['total_tokens'])} | 估算费用 {cost_disp}"
     )
     for tname, label in (("agy", "AGY"), ("codex", "Codex")):
         b = summary["by_tool"][tname]
@@ -1701,9 +1770,11 @@ def tui_main(scr: Any) -> None:
     filters = [("全部", None, None), ("当前项目", None, cur_project), ("AGY", "agy", None), ("Codex", "codex", None)]
     ranges = [("今日", 1), ("近7天", 7), ("全部", None)]
     views = ("明细", "每日累计")
+    sorts = ("最近", "消耗")
     f_idx = 0
     r_idx = 2  # default: 全部
     v_idx = 0
+    s_idx = 0
     scroll = 0
     status_msg = ""
 
@@ -1742,6 +1813,7 @@ def tui_main(scr: Any) -> None:
     cached_ov: dict[str, Any] = {}
     cached_summary: dict[str, Any] = {}
     cached_filter_key: Any = None
+    agy_titles: dict[str, str] = {}
 
     def ui_stamp() -> tuple[Any, ...]:
         d = state_dir()
@@ -1788,7 +1860,7 @@ def tui_main(scr: Any) -> None:
             pass
 
     def refresh_cache(force: bool = False) -> None:
-        nonlocal last_stamp, last_sqlite_sync, cached_sessions, cached_events, cached_ov, cached_summary, cached_filter_key
+        nonlocal last_stamp, last_sqlite_sync, cached_sessions, cached_events, cached_ov, cached_summary, cached_filter_key, agy_titles
         now_m = time.monotonic()
         if force or (now_m - last_sqlite_sync >= 15.0):
             try:
@@ -1800,6 +1872,7 @@ def tui_main(scr: Any) -> None:
         if force or st != last_stamp or not cached_ov:
             cached_sessions, cached_events = load_ledger()
             cached_ov = compute_cumulative_overview(cached_sessions, cached_events)
+            agy_titles = load_agy_titles()
             last_stamp = st
             cached_filter_key = None
         f_key = (f_idx, r_idx, last_stamp)
@@ -1826,20 +1899,34 @@ def tui_main(scr: Any) -> None:
         f_label, _, _ = filters[f_idx]
         r_label, _ = ranges[r_idx]
         v_label = views[v_idx]
+        s_label = sorts[s_idx]
         summary = cached_summary
         ov = cached_ov
         tot = summary["totals"]
-        items = summary["sessions"]
+        items = list(summary["sessions"])
+        if s_idx == 1:
+            items.sort(
+                key=lambda x: (
+                    to_int(x.get("input_tokens"))
+                    + to_int(x.get("output_tokens"))
+                    + to_int(x.get("cache_read_tokens"))
+                    + to_int(x.get("cache_write_tokens"))
+                ),
+                reverse=True,
+            )
         age = _seconds_since_iso(ov["last_event_ts"])
         live_tag = "● 实时" if (age is not None and age <= 30.0) else now_local().strftime("%H:%M:%S")
         brand_prefix = "◆ AgentCapsule  /  Token 消耗统计与记录"
-        put(0, 1, f"{brand_prefix}   [筛选: {f_label}]  [范围: {r_label}]  [视图: {v_label}]  {live_tag}", title_attr)
+        put(0, 1, f"{brand_prefix}   [筛选: {f_label}]  [范围: {r_label}]  [排序: {s_label}]  [视图: {v_label}]  {live_tag}", title_attr)
         if rows >= 6:
             put(1, 1, "─" * max(4, min(cols - 3, 120)), dim_attr)
+        all_tot = to_int(ov["all_time"]["total_tokens"])
+        all_cn = fmt_cn_scale(all_tot)
+        all_disp = f"{fmt_tok(all_tot)}(≈{all_cn})" if all_cn else fmt_tok(all_tot)
         put(
             2, 1,
-            f"今日 {fmt_tok(ov['today']['total_tokens'])}  ·  近7天 {fmt_tok(ov['days_7']['total_tokens'])}  ·  "
-            f"历史累计 {fmt_tok(ov['all_time']['total_tokens'])}  ·  选中范围 {fmt_tok(tot['total_tokens'])} (会话 {tot['sessions_count']})",
+            f"今日 {fmt_tok(ov['today']['total_tokens'])} · 近7天 {fmt_tok(ov['days_7']['total_tokens'])} · "
+            f"累计 {all_disp} · 净耗 {fmt_tok(tot['net_tokens'])} · 缓命 {tot['cache_hit_pct']:.0f}% (会话 {tot['sessions_count']})",
             accent_attr,
         )
         all_agy = to_int(ov["all_time"]["by_tool"]["agy"])
@@ -1886,7 +1973,7 @@ def tui_main(scr: Any) -> None:
                 put(body_top + row_i, 1, " ".join(cols_out), accent_attr if row_i == 0 else 0)
         else:
             if cols >= 94:
-                hdr_line = " ".join([
+                hdr_parts = [
                     pad_cells("工具", 7),
                     pad_cells("项目", 12),
                     pad_cells("模型", 16),
@@ -1896,7 +1983,10 @@ def tui_main(scr: Any) -> None:
                     pad_cells("Cache", 7, True),
                     pad_cells("合计", 7, True),
                     pad_cells("最近更新", 16),
-                ])
+                ]
+                if cols >= 114:
+                    hdr_parts.append(pad_cells("会话", 22))
+                hdr_line = " ".join(hdr_parts)
             else:
                 hdr_line = " ".join([
                     pad_cells("工具", 7),
@@ -1926,7 +2016,7 @@ def tui_main(scr: Any) -> None:
                     tool_str = str(s.get("tool") or "").upper()
                     tool_lbl = ("●" if is_active else " ") + tool_str
                     if cols >= 94:
-                        ln = " ".join([
+                        row_parts = [
                             pad_cells(tool_lbl, 7),
                             pad_cells(str(s.get("project") or "-"), 12),
                             pad_cells(str(s.get("model") or "-"), 16),
@@ -1936,7 +2026,12 @@ def tui_main(scr: Any) -> None:
                             pad_cells(fmt_tok(s_cache), 7, True),
                             pad_cells(fmt_tok(total_tok), 7, True),
                             pad_cells(ts_short, 16),
-                        ])
+                        ]
+                        if cols >= 114:
+                            sid_str = str(s.get("session_id") or "")
+                            sess_name = str(s.get("title") or agy_titles.get(sid_str) or sid_str[:8] or "-")
+                            row_parts.append(pad_cells(sess_name, 22))
+                        ln = " ".join(row_parts)
                     else:
                         ln = " ".join([
                             pad_cells(tool_lbl, 7),
@@ -1953,7 +2048,7 @@ def tui_main(scr: Any) -> None:
 
         if rows >= 4:
             put(rows - 2, 1, status_msg or f"本地目录: {state_dir()}  (按需变更刷新 + 15s SQLite 检查；仅保存数字)", dim_attr)
-            put(rows - 1, 1, "↑↓/PgUp/PgDn 滚动 · f 筛选 · t 范围 · v 明细/每日累计 · r 同步刷新 · e 导出 · q/Ctrl+q 回首页", title_attr)
+            put(rows - 1, 1, "↑↓/PgUp/PgDn 滚动 · f 筛选 · t 范围 · s 排序 · v 明细/每日 · r 刷新 · e 导出 · q/Ctrl+q 回首页", title_attr)
         scr.refresh()
         return body_h
 
@@ -1991,6 +2086,10 @@ def tui_main(scr: Any) -> None:
             r_idx = (r_idx + 1) % len(ranges)
             scroll = 0
             status_msg = f"已切换时间范围: {ranges[r_idx][0]}"
+        elif key in ("s", "S"):
+            s_idx = (s_idx + 1) % len(sorts)
+            scroll = 0
+            status_msg = "已切换排序: " + ("按消耗降序" if s_idx == 1 else "按最近更新")
         elif key in ("v", "V"):
             v_idx = (v_idx + 1) % len(views)
             scroll = 0

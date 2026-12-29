@@ -735,6 +735,7 @@ static partial class Capsule {
         const int HitCancelPrompt = 22;
         const int HitSendText = 23;
         const int HitChartBar = 30;
+        const int HitHeroCopy = 31;
 
         readonly UiCache ui = new UiCache();
         readonly System.Windows.Forms.Timer pollTimer;
@@ -799,6 +800,7 @@ static partial class Capsule {
         string sendFeedback = "";
         Color sendFeedbackColor;
         DateTime feedbackUntil = DateTime.MinValue;
+        DateTime copyFlashUntil = DateTime.MinValue;
         string armedKey = "";
         DateTime armedUntil = DateTime.MinValue;
         int hoverChartCol = -1;
@@ -1068,7 +1070,7 @@ static partial class Capsule {
 
         bool NeedsAnimation() {
             if (IsDisposed || !Visible) return false;
-            if (busy || sending || IsFlashing("AGY") || IsFlashing("Codex") || armedKey.Length > 0) return true;
+            if (busy || sending || IsFlashing("AGY") || IsFlashing("Codex") || armedKey.Length > 0 || copyFlashUntil > DateTime.UtcNow) return true;
             if (current != null) {
                 if (current.Prompts.Count > 0) return true;
                 EventItem a = LatestEvent(current, "AGY");
@@ -1103,6 +1105,9 @@ static partial class Capsule {
             }
             if (armedKey.Length > 0 && DateTime.UtcNow >= armedUntil) {
                 armedKey = ""; dirty = true;
+            }
+            if (copyFlashUntil != DateTime.MinValue && DateTime.UtcNow >= copyFlashUntil) {
+                copyFlashUntil = DateTime.MinValue; dirty = true;
             }
             SyncAnimTimer();
             if (dirty) {
@@ -1274,6 +1279,7 @@ static partial class Capsule {
                 hits.Add(new HitRegion { Rect = new RectangleF(86f + tw * 2f, 50f, tw, 26f), Kind = HitTab2 });
                 hits.Add(new HitRegion { Rect = new RectangleF(w - 100f, 50f, 88f, 26f), Kind = HitDaily });
                 if (!dailyView) {
+                    hits.Add(new HitRegion { Rect = new RectangleF(12f, 84f, w - 24f, 152f), Kind = HitHeroCopy });
                     float chartX = 24f, chartW = w - 48f;
                     float slotW = chartW / 7f;
                     for (int col = 0; col < 7; col++) {
@@ -1512,6 +1518,7 @@ static partial class Capsule {
             else if (h.Kind == HitBack) { tokenView = false; hoverChartCol = -1; ComputeLayout(); ApplySize(true); LayoutControls(); Invalidate(); }
             else if (h.Kind == HitDaily) { dailyView = !dailyView; hoverChartCol = -1; ComputeLayout(); Invalidate(); }
             else if (h.Kind == HitTab0 || h.Kind == HitTab1 || h.Kind == HitTab2) { tab = h.Kind - HitTab0; SavePrefs(); Invalidate(); }
+            else if (h.Kind == HitHeroCopy) CopyTokenSummary();
             else if (h.Kind == HitToggleTarget) {
                 replyTool = replyTool == "AGY" ? "Codex" : "AGY";
                 UpdateCueBanner(); ComputeLayout(); ApplySize(true); LayoutControls(); Invalidate();
@@ -1521,6 +1528,28 @@ static partial class Capsule {
             } else if (h.Kind == HitChoiceOption) HandleChoiceClick(h.Tool, h.Hash, h.Index);
             else if (h.Kind == HitCancelPrompt) SendActionAsync(BuildSendCancelJson(h.Tool, h.Hash), false);
             else if (h.Kind == HitSendText) SendReplyTextAsync();
+        }
+
+        void CopyTokenSummary() {
+            if (usage == null || usage.HubError) return;
+            Day d = usage.Period(tab);
+            string[] labels = new[] { "今日", "近7天", "累计" };
+            long sum = (d.A.HasValue ? d.A.Value : 0L) + (d.C.HasValue ? d.C.Value : 0L);
+            long net = d.Net.HasValue ? d.Net.Value : 0L;
+            long cache = d.CacheTotal.HasValue ? d.CacheTotal.Value : 0L;
+            int hitPct = sum > 0 ? (int)Math.Round(100.0 * cache / sum) : 0;
+            string cn = CnScale(d.Total);
+            string cnPart = cn.Length > 0 ? (" (≈" + cn + ")") : "";
+            string summary = BrandTitle + " Token " + labels[Math.Max(0, Math.Min(2, tab))] + ": "
+                           + ShortNum(d.Total) + cnPart + " [" + ExactNum(d.Total) + "] · 净耗 "
+                           + ShortNum(net) + " · 缓命 " + hitPct.ToString(Inv) + "% · AGY "
+                           + ShortNum(d.A) + " / Codex " + ShortNum(d.C);
+            try {
+                Clipboard.SetText(summary);
+                copyFlashUntil = DateTime.UtcNow.AddSeconds(2.0);
+                SyncAnimTimer();
+                Invalidate();
+            } catch (Exception) { }
         }
 
         void HandleChoiceClick(string tool, string hash, int index) {
@@ -1703,8 +1732,19 @@ static partial class Capsule {
         }
 
         void UpdateTooltip() {
-            string tokLine = (usage != null && !usage.HubError)
-                ? ("\nToken 今日 " + ShortNum(usage.Days[0].Total) + " · 累计 " + ShortNum(usage.Days[7].Total)) : "";
+            string tokLine = "";
+            if (usage != null && !usage.HubError) {
+                Day d0 = usage.Days[0];
+                Day d7 = usage.Days[7];
+                long s7 = (d7.A.HasValue ? d7.A.Value : 0L) + (d7.C.HasValue ? d7.C.Value : 0L);
+                long c7 = d7.CacheTotal.HasValue ? d7.CacheTotal.Value : 0L;
+                int hp = s7 > 0 ? (int)Math.Round(100.0 * c7 / s7) : 0;
+                string cn0 = CnScale(d0.Total);
+                string cn7 = CnScale(d7.Total);
+                tokLine = "\nToken 今日 " + ShortNum(d0.Total) + (cn0.Length > 0 ? " (≈" + cn0 + ")" : "")
+                        + " · 累计 " + ShortNum(d7.Total) + (cn7.Length > 0 ? " (≈" + cn7 + ")" : "")
+                        + " · 缓命 " + hp.ToString(Inv) + "%";
+            }
             string text = connection + (TopMost ? " · 已置顶" : "") + "\n"
                         + ToolTipLine("AGY") + "\n" + ToolTipLine("Codex") + tokLine
                         + "\n左键展开 · 拖动吸附 · 右键菜单";
@@ -2169,15 +2209,30 @@ static partial class Capsule {
                 DrawAmbientGlow(g, w - 76f, 116f, 68f, 34f, Color.FromArgb(20, theme.CodexDeep));
             }
             string syncLabel = (usage != null && !string.IsNullOrEmpty(usage.Sync)) ? (usage.Sync + " 同步") : "等待同步";
-            ui.DrawText(g, "账本合计", new RectangleF(24f, 92f, 80f, 16f), 10.4f, theme.Secondary, "Microsoft YaHei UI", false, false, false);
-            DrawPill(ui, g, w - 98f, 92f, 74f, 17f, syncLabel, theme.Green, Color.FromArgb(theme.IsLight ? 24 : 22, theme.Green), Color.FromArgb(62, theme.Green), "Microsoft YaHei UI", 9.4f, false);
-
-            ui.DrawText(g, ShortNum(d.Total), new RectangleF(24f, 108f, 180f, 32f), 24f, theme.Ink, "Segoe UI Semibold", true, false, false);
-            ui.DrawText(g, ExactNum(d.Total), new RectangleF(w - 160f, 116f, 136f, 20f), 11f, theme.Subtle, "Consolas", false, true, false);
-
+            bool copied = copyFlashUntil > DateTime.UtcNow;
             long av = d.A.HasValue ? d.A.Value : 0L;
             long cv = d.C.HasValue ? d.C.Value : 0L;
             long sum = av + cv;
+            ui.DrawText(g, "账本合计", new RectangleF(24f, 92f, 56f, 16f), 10.2f, theme.Secondary, "Microsoft YaHei UI", false, false, false);
+            if (sum > 0) {
+                long net = d.Net.HasValue ? d.Net.Value : 0L;
+                long cache = d.CacheTotal.HasValue ? d.CacheTotal.Value : 0L;
+                int hitPct = (int)Math.Round(100.0 * cache / sum);
+                DrawPill(ui, g, 82f, 92f, 174f, 17f, "净耗 " + ShortNum(net) + " · 缓命 " + hitPct.ToString(Inv) + "%",
+                         theme.Codex, Color.FromArgb(theme.IsLight ? 22 : 24, theme.Codex), Color.FromArgb(62, theme.Codex),
+                         "Microsoft YaHei UI", 9.2f, false);
+            }
+            DrawPill(ui, g, w - 98f, 92f, 74f, 17f, copied ? "✓ 已复制" : syncLabel, theme.Green,
+                     Color.FromArgb(copied ? 36 : (theme.IsLight ? 24 : 22), theme.Green),
+                     Color.FromArgb(copied ? 120 : 62, theme.Green), "Microsoft YaHei UI", 9.4f, copied);
+
+            ui.DrawText(g, ShortNum(d.Total), new RectangleF(24f, 108f, 175f, 32f), 24f, theme.Ink, "Segoe UI Semibold", true, false, false);
+            ui.DrawText(g, ExactNum(d.Total), new RectangleF(w - 170f, 108f, 146f, 16f), 10.5f, theme.Secondary, "Consolas", false, true, false);
+            string cn = CnScale(d.Total);
+            if (cn.Length > 0) {
+                ui.DrawText(g, "≈ " + cn, new RectangleF(w - 188f, 124f, 164f, 15f), 9.4f, theme.Subtle, "Microsoft YaHei UI", false, true, false);
+            }
+
             DrawStackedHBar(g, 24f, 144f, w - 48f, 8f, av, cv, theme);
             ui.DrawText(g, sum > 0 ? ("AGY " + (int)Math.Round(100.0 * av / sum) + "%") : "AGY -", new RectangleF(24f, 155f, 120f, 14f), 9.6f, theme.Agy, "Segoe UI Semibold", true, false, false);
             ui.DrawText(g, sum > 0 ? ("Codex " + (int)Math.Round(100.0 * cv / sum) + "%") : "Codex -", new RectangleF(w - 144f, 155f, 120f, 14f), 9.6f, theme.Codex, "Segoe UI Semibold", true, true, false);
@@ -2198,7 +2253,7 @@ static partial class Capsule {
             ui.DrawText(g, tool, new RectangleF(x + 22f, y + 7f, 48f, 18f), 10.8f, tint, "Segoe UI Semibold", true, false, false);
             ui.DrawText(g, ShortNum(total), new RectangleF(x + 70f, y + 7f, w - 79f, 18f), 11.4f, theme.Ink, "Consolas", true, true, false);
             DrawCompositionBar(g, x + 10f, y + 27f, w - 20f, 4f, inp, outp, cache, theme);
-            ui.DrawText(g, "入 " + ShortNum(inp) + " · 出 " + ShortNum(outp) + " · 缓 " + ShortNum(cache), new RectangleF(x + 10f, y + 34f, w - 20f, 14f), 9.0f, theme.Subtle, "Microsoft YaHei UI", false, false, false);
+            ui.DrawText(g, "入" + ShortNum(inp) + " · 出" + ShortNum(outp) + " · 缓" + ShortNum(cache), new RectangleF(x + 8f, y + 34f, w - 16f, 14f), 8.6f, theme.Subtle, "Microsoft YaHei UI", false, false, false);
         }
 
         void DrawInteractiveChartCard(Graphics g, float x, float y, float w, float h) {
@@ -2305,7 +2360,9 @@ static partial class Capsule {
             }
             using (var p = new Pen(theme.Divider, 1f)) g.DrawLine(p, 20f, 364f, w - 20f, 364f);
             long? nativeSnap = usage != null ? usage.Native : null;
-            string foot = (usage != null && usage.SaveError) ? "记录未保存，将自动重试" : ("Codex 累计 " + ExactNum(nativeSnap) + " · 保存于 token-daily.tsv");
+            string nCn = CnScale(nativeSnap);
+            string foot = (usage != null && usage.SaveError) ? "记录未保存，将自动重试"
+                        : ("Codex 累计 " + ExactNum(nativeSnap) + (nCn.Length > 0 ? " (≈" + nCn + ")" : "") + " · 保存于 token-daily.tsv");
             ui.DrawText(g, foot, new RectangleF(22f, 369f, w - 44f, 20f), 9.8f, usage != null && usage.SaveError ? theme.Red : theme.Subtle, "Microsoft YaHei UI", false, false, false);
         }
 
@@ -2377,6 +2434,10 @@ static partial class Capsule {
                 expanded = true; tokenView = false; dailyView = false; animPhase = 0.9f;
             } else if (mode == "tokens") {
                 expanded = true; tokenView = true; dailyView = false; tab = 1; hoverChartCol = 4;
+            } else if (mode == "tokens_cum") {
+                u.Days[7].AIn = 17747311L; u.Days[7].AOut = 4062560L; u.Days[7].ACache = 161875146L;
+                u.Days[7].CIn = 67118L; u.Days[7].COut = 2327L; u.Days[7].CCache = 459383L;
+                expanded = true; tokenView = true; dailyView = false; tab = 2; hoverChartCol = -1;
             } else if (mode == "daily") {
                 expanded = true; tokenView = true; dailyView = true;
             }
@@ -2391,7 +2452,8 @@ static partial class Capsule {
             { "bento", "porcelain", "3-bento-porcelain.png" },
             { "tokens", "obsidian", "4-token-overview.png" },
             { "daily", "obsidian", "5-token-daily.png" },
-            { "concurrent", "obsidian", "6-bento-concurrent.png" }
+            { "concurrent", "obsidian", "6-bento-concurrent.png" },
+            { "tokens_cum", "obsidian", "7-token-cumulative.png" }
         };
         for (int i = 0; i < specs.GetLength(0); i++) {
             using (var w = new Widget(null, true)) {
