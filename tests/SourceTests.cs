@@ -199,6 +199,16 @@ static class SourceTests {
             }
         }
 
+        Check(Capsule.CountActiveSessions(null, "AGY") == 0, "active count null");
+        var concView = new View();
+        concView.Events.Add(new EventItem { Tool = "AGY", Id = "11111111", State = "working", Epoch = 1798180000 });
+        concView.Events.Add(new EventItem { Tool = "AGY", Id = "11111111", State = "working", Epoch = 1798180010 });
+        concView.Events.Add(new EventItem { Tool = "AGY", Id = "22222222", State = "pending", Epoch = 1798180020 });
+        concView.Events.Add(new EventItem { Tool = "AGY", Id = "33333333", State = "reply", Epoch = 1798180030 });
+        concView.Events.Add(new EventItem { Tool = "Codex", Id = "44444444", State = "working", Epoch = 1798180040 });
+        Check(Capsule.CountActiveSessions(concView, "AGY") == 2, "active count AGY distinct");
+        Check(Capsule.CountActiveSessions(concView, "Codex") == 1, "active count Codex");
+
         string previewDir = Environment.GetEnvironmentVariable("CAPSULE_PREVIEW_DIR");
         if (!string.IsNullOrEmpty(previewDir)) {
             Capsule.RenderPreviewSuite(previewDir);
@@ -207,7 +217,7 @@ static class SourceTests {
             string tmpPrev = Path.Combine(Path.GetTempPath(), "ac-prev-" + Guid.NewGuid().ToString("N"));
             try {
                 Capsule.RenderPreviewSuite(tmpPrev);
-                foreach (var fn in new[] { "1-compact-obsidian.png", "2-bento-obsidian.png", "3-bento-porcelain.png", "4-token-overview.png", "5-token-daily.png" }) {
+                foreach (var fn in new[] { "1-compact-obsidian.png", "2-bento-obsidian.png", "3-bento-porcelain.png", "4-token-overview.png", "5-token-daily.png", "6-bento-concurrent.png" }) {
                     Check(File.Exists(Path.Combine(tmpPrev, fn)) && new FileInfo(Path.Combine(tmpPrev, fn)).Length > 1000, "preview " + fn);
                 }
             } finally {

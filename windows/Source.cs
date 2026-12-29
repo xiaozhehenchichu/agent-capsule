@@ -691,6 +691,18 @@ static partial class Capsule {
         return best;
     }
 
+    internal static int CountActiveSessions(View view, string tool) {
+        if (view == null) return 0;
+        var seenIds = new HashSet<string>();
+        for (int i = 0; i < view.Events.Count; i++) {
+            EventItem e = view.Events[i];
+            if (e.Tool == tool && (e.State == "working" || e.State == "pending")) {
+                seenIds.Add(e.Id);
+            }
+        }
+        return seenIds.Count;
+    }
+
     internal static DateTime LocalTime(long epoch) {
         return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(epoch).ToLocalTime();
     }

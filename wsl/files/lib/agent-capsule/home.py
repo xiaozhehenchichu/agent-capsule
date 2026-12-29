@@ -274,6 +274,9 @@ def main(scr):
 
     i = 0
     command = None
+    picking_project = False
+    proj_list = []
+    proj_idx = 0
     message = ""
     scr.timeout(1000)
 
@@ -286,10 +289,56 @@ def main(scr):
     agent_states = read_agent_states(stat_d, boot_id)
 
     here = pathlib.Path.cwd().resolve()
+    work_root = (pathlib.Path.home() / "work").resolve()
+    is_root_shared = (here == work_root)
     try:
         short = "~/" + str(here.relative_to(pathlib.Path.home()))
     except ValueError:
         short = str(here)
+
+    def list_work_projects():
+        try:
+            if not work_root.is_dir():
+                return []
+            return [
+                p for p in sorted(work_root.iterdir(), key=lambda x: x.name)
+                if p.is_dir() and not p.name.startswith(".")
+            ]
+        except OSError:
+            return []
+
+    def switch_to_project(target_path):
+        tmux_env = os.environ.get("TMUX", "")
+        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "agent-capsule"
+        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "agent-capsule")
+        env = dict(os.environ, AGENT_CAPSULE_SOCKET=sock)
+        try:
+            r = subprocess.run(
+                [legacy, "--detached", str(target_path)],
+                capture_output=True, text=True, env=env, timeout=8,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "切换项目工作台失败，请稍后重试。"
+        if r.returncode != 0:
+            return "切换项目工作台失败，请稍后重试。"
+        target_sess = ""
+        for ln in r.stdout.splitlines():
+            if ln.startswith("session="):
+                target_sess = ln.split("=", 1)[1].strip()
+                break
+        if not target_sess:
+            return "切换项目工作台失败，请稍后重试。"
+        if target_sess == session:
+            return "已在当前项目工作台。"
+        rc = tmux("list-clients", "-t", "=" + session, "-F", "#{client_tty}")
+        clients = [
+            c for c in rc.stdout.splitlines() if c.startswith("/dev/") and "\t" not in c
+        ]
+        if rc.returncode == 0 and len(clients) == 1:
+            sw = tmux("switch-client", "-c", clients[0], "-t", "=" + target_sess)
+        else:
+            sw = tmux("switch-client", "-t", "=" + target_sess)
+        return "" if sw.returncode == 0 else "切换项目工作台失败，请稍后重试。"
 
     def leave():
         r = tmux("list-clients", "-t", "=" + session, "-F", "#{client_tty}")
@@ -382,9 +431,19 @@ def main(scr):
         put(0, 1, brand, attrs["brand"])
         active_cnt = sum(1 for t in ("AGY", "Codex") if t in wins_now)
         clock_s = f"{active_cnt}/2 运行 · " + datetime.datetime.now().strftime("%H:%M")
-        put(0, 1 + text_cells(brand) + 2, f"/  工作台   {short}", attrs["dim"])
+        path_txt = f"/  工作台   {short}"
+        path_x = 1 + text_cells(brand) + 2
+        put(0, path_x, path_txt, attrs["dim"])
+        clock_x = cols - 2 - text_cells(clock_s)
+        iso_txt = "⚠ 根目录共享(按p隔离)" if is_root_shared else "✓ 单项目隔离"
+        iso_attr = attrs["gold"] if is_root_shared else attrs["green"]
+        iso_x = path_x + text_cells(path_txt) + 2
+        iso_drawn = False
+        if iso_x + text_cells(iso_txt) + 2 < (clock_x if cols > 54 else cols - 2):
+            put(0, iso_x, iso_txt, iso_attr)
+            iso_drawn = True
         if cols > 54:
-            put(0, cols - 2 - text_cells(clock_s), clock_s, attrs["dim"])
+            put(0, clock_x, clock_s, attrs["dim"])
 
         if rows > 10:
             put(1, 1, "─" * rule_w, attrs["dim"])
@@ -396,6 +455,15 @@ def main(scr):
                 f" · 累计 {fmt_tok(tok_data['all'])}"
             )
             put(2, 1, tok_txt, attrs["title"])
+            if not iso_drawn:
+                ix2 = cols - 2 - text_cells(iso_txt)
+                if 1 + text_cells(tok_txt) + 2 < ix2:
+                    put(2, ix2, iso_txt, iso_attr)
+                else:
+                    short_iso = "⚠ 共享(p)" if is_root_shared else "✓ 隔离"
+                    ix3 = cols - 2 - text_cells(short_iso)
+                    if 1 + text_cells(tok_txt) + 2 < ix3:
+                        put(2, ix3, short_iso, iso_attr)
             if cols >= 78:
                 put(3, 1, f"✦ AGY {fmt_tok(tok_data['agy'])}", attrs["purple"])
                 put(3, 1 + text_cells(f"✦ AGY {fmt_tok(tok_data['agy'])}") + 2, f"·  >_ Codex {fmt_tok(tok_data['cdx'])}", attrs["blue"])
@@ -408,6 +476,26 @@ def main(scr):
             first = 2
         else:
             first = 1
+
+        if picking_project:
+            put(first, 1, "选择单项目隔离工作台 (独立沙箱目录 · 互不串写)", attrs["title"])
+            list_first = first + 1
+            p_count = max(1, min(len(proj_list), rows - list_first - 3))
+            p_start = min(max(proj_idx - p_count + 1, 0), max(0, len(proj_list) - p_count))
+            for pj in range(p_start, p_start + p_count):
+                p_item = proj_list[pj]
+                row_y = list_first + pj - p_start
+                sel = (proj_idx == pj)
+                num_s = str(pj + 1) if pj < 9 else " "
+                cur_tag = "  ✓ 当前" if p_item.resolve() == here else ""
+                line_s = f"{'▶' if sel else ' '} [{num_s}] {p_item.name}{cur_tag}"
+                put(row_y, 1, line_s, attrs["picked"] if sel else 0)
+            if rows >= 6:
+                put(rows - 3, 1, "─" * rule_w, attrs["dim"])
+            put(rows - 2, 1, message or "↑↓/j/k 选择项目 · 1-9/Enter 切换独立工作台 · Esc/q 返回", attrs["title"])
+            put(rows - 1, 1, "说明：进入单项目后，AGY/Codex 仅在所选子项目目录内运行与写入", attrs["dim"])
+            scr.refresh()
+            return
 
         count = max(1, min(len(ITEMS), rows - first - 3))
         start = min(max(i - count + 1, 0), len(ITEMS) - count)
@@ -438,7 +526,7 @@ def main(scr):
             put(rows - 2, 1, command + " ▌", attrs["title"])
             put(rows - 1, 1, "Enter 确认  ·  Esc 取消", attrs["dim"])
         else:
-            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · r 刷新 · n/Ctrl+n 新会话 · Ctrl+q 暂离", attrs["title"])
+            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · p 切项目 · r 刷新 · n 新会话 · Ctrl+q 暂离", attrs["title"])
             put(
                 rows - 1,
                 1,
@@ -483,6 +571,24 @@ def main(scr):
             elif isinstance(key, str) and key.isprintable() and len(command) < 40:
                 command += key
             continue
+        if picking_project:
+            if key in ("\x1b", "\x03", "q", "Q", "p", "P"):
+                picking_project = False
+                message = ""
+            elif key in (curses.KEY_UP, curses.KEY_LEFT, "k", "K"):
+                if proj_list:
+                    proj_idx = (proj_idx - 1) % len(proj_list)
+            elif key in (curses.KEY_DOWN, curses.KEY_RIGHT, "j", "J"):
+                if proj_list:
+                    proj_idx = (proj_idx + 1) % len(proj_list)
+            elif isinstance(key, str) and key in "123456789" and int(key) - 1 < len(proj_list):
+                proj_idx = int(key) - 1
+                message = switch_to_project(proj_list[proj_idx])
+                picking_project = False
+            elif key in ("\n", "\r", curses.KEY_ENTER) and proj_list:
+                message = switch_to_project(proj_list[proj_idx])
+                picking_project = False
+            continue
         message = ""
         if key in (curses.KEY_UP, curses.KEY_LEFT, "k", "K"):
             i = (i - 1) % len(ITEMS)
@@ -491,6 +597,17 @@ def main(scr):
         elif isinstance(key, str) and key in ("1", "2", "3", "4", "5", "6"):
             i = int(key) - 1
             message = activate_item(i)
+        elif key in ("p", "P"):
+            proj_list = list_work_projects()
+            if not proj_list:
+                message = "~/work 下暂无子项目目录"
+            else:
+                proj_idx = 0
+                for pk, pp in enumerate(proj_list):
+                    if pp.resolve() == here:
+                        proj_idx = pk
+                        break
+                picking_project = True
         elif key in ("r", "R"):
             wins_now = open_windows()
             last_stamp = state_stamp(led_d, stat_d)

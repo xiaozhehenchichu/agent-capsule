@@ -10,9 +10,9 @@ import sys
 import tempfile
 
 HASHES = {
-    "bin/agent-capsule": "276002e6270b1a446337d564903aad8a9dbbb8799d7e26f9823b024fee805f02",
-    "bin/agent-capsule-tokens": "63f06ca5a55fe0d85cf3a8e439d7ed4bcbe7417472c4206603af94adb4e82444",
-    "lib/agent-capsule/home.py": "823b49458b6a484cde8e2a20f1369769c82fee9a16b8801beadcae5b49dbf7e5",
+    "bin/agent-capsule": "4c3f8e129ef3f7e10f3a54d0c2eaa92af0fdbe043b336ce70e045f9c42207e18",
+    "bin/agent-capsule-tokens": "1d32b70496fa9a3d77251b4512c9a2712ef6a859fbb8c44d208f547b265bb9ae",
+    "lib/agent-capsule/home.py": "d8f7229bdec2caec54471900753dfdc9c0c7f69ed9b71b1f0e542f624cd794bc",
     "lib/agent-capsule/status.py": "b1b4a1ebb7be003e929356ff48395a84fa45d3c1a73e188cd7083b9b34104691",
     "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
 }

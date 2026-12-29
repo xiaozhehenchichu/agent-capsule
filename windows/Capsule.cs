@@ -1669,7 +1669,11 @@ static partial class Capsule {
             if (source == null) return "未配";
             if (current == null) return "离线";
             if (current.Prompts.ContainsKey(tool)) return "待选";
+            int activeCnt = CountActiveSessions(current, tool);
             EventItem ev = LatestEvent(current, tool);
+            if (activeCnt >= 2 && ev != null && (ev.State == "working" || ev.State == "pending")) {
+                return activeCnt.ToString(Inv) + " 并发";
+            }
             if (ev != null) return ShortStates[ev.State];
             bool open = current.Panes.ContainsKey(tool) && current.Panes[tool];
             return open ? "空闲" : "按需";
@@ -1689,11 +1693,13 @@ static partial class Capsule {
             if (current == null) return tool + "：等待 WSL 连接";
             bool open = current.Panes.ContainsKey(tool) && current.Panes[tool];
             string panel = open ? "面板已打开" : "按需待启动";
+            int activeCnt = CountActiveSessions(current, tool);
+            string concSuffix = activeCnt >= 2 ? (" · " + activeCnt.ToString(Inv) + " 个独立会话并发中") : "";
             PromptInfo pr;
-            if (current.Prompts.TryGetValue(tool, out pr)) return tool + "：" + panel + " · 待选择 (" + pr.Options.Count + " 项)";
+            if (current.Prompts.TryGetValue(tool, out pr)) return tool + "：" + panel + " · 待选择 (" + pr.Options.Count + " 项)" + concSuffix;
             EventItem ev = LatestEvent(current, tool);
             if (ev == null) return tool + "：" + panel + " · 暂无会话";
-            return tool + "：" + panel + " · " + States[ev.State] + " (" + LocalTime(ev.Epoch).ToString("HH:mm") + ")";
+            return tool + "：" + panel + " · " + States[ev.State] + " (" + LocalTime(ev.Epoch).ToString("HH:mm") + ")" + concSuffix;
         }
 
         void UpdateTooltip() {
@@ -1875,7 +1881,9 @@ static partial class Capsule {
             DrawSpotlightDock(g, w, drawPlaceholder);
 
             // Recent Activity Timeline
-            ui.DrawText(g, "最近动态", new RectangleF(14f, eventsHeaderY, 120f, 18f), 10.6f, theme.Secondary, "Microsoft YaHei UI", true, false, false);
+            int totalActive = CountActiveSessions(current, "AGY") + CountActiveSessions(current, "Codex");
+            string timelineHdr = totalActive >= 2 ? ("最近独立会话 · " + totalActive.ToString(Inv) + " 并发") : "最近独立会话";
+            ui.DrawText(g, timelineHdr, new RectangleF(14f, eventsHeaderY, 220f, 18f), 10.6f, theme.Secondary, "Microsoft YaHei UI", true, false, false);
             if (visibleEventRows > 0) ui.DrawText(g, "时间", new RectangleF(w - 64f, eventsHeaderY, 50f, 18f), 10f, theme.Subtle, "Microsoft YaHei UI", false, true, false);
 
             if (visibleEventRows == 0) {
@@ -1935,7 +1943,10 @@ static partial class Capsule {
             else DrawCodexIcon(g, x + 21f, y + 21f, 4.9f, tint);
             ui.DrawText(g, tool, new RectangleF(x + 37f, y + 10f, 46f, 22f), 12f, theme.Ink, "Segoe UI Semibold", true, false, false);
 
-            string stText = pr != null ? "待选择" : (ev != null ? ShortStates[ev.State] : (current == null ? "离线" : (open ? "空闲" : "按需")));
+            int activeCnt = CountActiveSessions(current, tool);
+            string stText = pr != null ? "待选择"
+                : ((activeCnt >= 2 && (effState == "working" || effState == "pending")) ? (activeCnt.ToString(Inv) + " 并发")
+                : (ev != null ? ShortStates[ev.State] : (current == null ? "离线" : (open ? "空闲" : "按需"))));
             Color stColor = pr != null ? theme.Gold : (ev != null ? theme.StateColor(ev.State) : theme.Subtle);
             float spW = stText.Length >= 3 ? 68f : 56f;
             float spX = x + w - spW - 9f;
@@ -1946,6 +1957,15 @@ static partial class Capsule {
             // Middle row: session meta / working shimmer / prompt count
             if (pr != null) {
                 ui.DrawText(g, pr.Options.Count + " 个待选项等待处理", new RectangleF(x + 11f, y + 36f, w - 22f, 16f), 10f, theme.Gold, "Microsoft YaHei UI", true, false, false);
+            } else if (effState == "working" && activeCnt >= 2) {
+                ui.DrawText(g, activeCnt.ToString(Inv) + " 个独立会话并行中", new RectangleF(x + 11f, y + 32f, w - 22f, 14f), 9.5f, theme.Codex, "Microsoft YaHei UI", true, false, false);
+                float trackX = x + 11f, trackW = w - 22f, trackY = y + 47.5f;
+                FillRound(g, trackX, trackY, trackW, 2.8f, 1.4f, theme.WellBg, Color.Empty);
+                float segW = trackW * 0.34f;
+                float tPos = (float)(0.5 + 0.5 * Math.Sin(animPhase * 0.9f));
+                FillGradientRound(g, trackX + (trackW - segW) * tPos, trackY, segW, 2.8f, 1.4f, tint, tintDeep, Color.Empty, Color.Empty, 1f);
+            } else if (effState == "pending" && activeCnt >= 2) {
+                ui.DrawText(g, activeCnt.ToString(Inv) + " 个独立会话等待中", new RectangleF(x + 11f, y + 35f, w - 22f, 16f), 9.8f, theme.Gold, "Microsoft YaHei UI", true, false, false);
             } else if (effState == "working") {
                 float trackX = x + 11f, trackW = w - 22f, trackY = y + 42f;
                 FillRound(g, trackX, trackY, trackW, 3.6f, 1.8f, theme.WellBg, Color.Empty);
@@ -2313,6 +2333,7 @@ static partial class Capsule {
             var v = new View();
             v.Panes["AGY"] = true; v.Panes["Codex"] = true;
             v.Events.Add(new EventItem { Tool = "AGY", Id = "a3f92c10", State = "working", Epoch = nowEp - 12 });
+            v.Events.Add(new EventItem { Tool = "AGY", Id = "b5e109f4", State = "working", Epoch = nowEp - 45 });
             v.Events.Add(new EventItem { Tool = "Codex", Id = "8be41d7a", State = "reply", Epoch = nowEp - 180 });
             v.Events.Add(new EventItem { Tool = "AGY", Id = "71c04e22", State = "reply", Epoch = nowEp - 960 });
             v.Ready["AGY"] = true; v.ReadyReason["AGY"] = "ok";
@@ -2352,6 +2373,8 @@ static partial class Capsule {
                 armedUntil = DateTime.UtcNow.AddSeconds(3.6);
                 sendFeedback = "再次点击确认：Allow once";
                 sendFeedbackColor = theme.Gold;
+            } else if (mode == "concurrent") {
+                expanded = true; tokenView = false; dailyView = false; animPhase = 0.9f;
             } else if (mode == "tokens") {
                 expanded = true; tokenView = true; dailyView = false; tab = 1; hoverChartCol = 4;
             } else if (mode == "daily") {
@@ -2367,7 +2390,8 @@ static partial class Capsule {
             { "bento", "obsidian", "2-bento-obsidian.png" },
             { "bento", "porcelain", "3-bento-porcelain.png" },
             { "tokens", "obsidian", "4-token-overview.png" },
-            { "daily", "obsidian", "5-token-daily.png" }
+            { "daily", "obsidian", "5-token-daily.png" },
+            { "concurrent", "obsidian", "6-bento-concurrent.png" }
         };
         for (int i = 0; i < specs.GetLength(0); i++) {
             using (var w = new Widget(null, true)) {

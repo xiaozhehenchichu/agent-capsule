@@ -130,7 +130,7 @@ def exercise(tmp: Path) -> None:
     run(hub, "--detached", home, ok=False)
     print("PASS installer dry-run, conflict, symlink, idempotence, workspace guard")
 
-    # 4. Lazy on-demand startup + Home Enter launch
+    # 4. Lazy on-demand startup + Home Enter launch + isolation badge & project switcher
     for agent_name in ("agy", "codex"):
         stub = tools / agent_name
         stub.write_text("#!/usr/bin/env bash\nexec sleep 300\n", encoding="utf-8")
@@ -141,12 +141,31 @@ def exercise(tmp: Path) -> None:
         assert re.fullmatch(r"AC-[0-9a-f]{16}", sess)
         wins = [x.strip() for x in tmux("list-windows", "-t", f"={sess}", "-F", "#{window_name}").stdout.splitlines() if x.strip()]
         assert "Home" in wins and "Tokens" in wins and "AGY" not in wins and "Codex" not in wins, wins
-        # Wait for Home to render [按需启动], then press Enter on AGY
+        # Wait for Home to render [按需启动] & single-project isolation badge without any │
+        home_cap = ""
         for _ in range(40):
+            home_cap = tmux("capture-pane", "-p", "-t", f"={sess}:Home").stdout
+            if "[按需启动]" in home_cap and "单项目隔离" in home_cap:
+                break
+            time.sleep(0.05)
+        assert "单项目隔离" in home_cap, home_cap
+        assert "│" not in home_cap, home_cap
+        # Open single-column project picker with 'p', verify zero │, then close with Esc
+        tmux("select-window", "-t", f"={sess}:Home")
+        tmux("send-keys", "-t", f"={sess}:Home", "p")
+        picker_cap = ""
+        for _ in range(30):
+            picker_cap = tmux("capture-pane", "-p", "-t", f"={sess}:Home").stdout
+            if "选择单项目隔离工作台" in picker_cap:
+                break
+            time.sleep(0.05)
+        assert "选择单项目隔离工作台" in picker_cap and project.name in picker_cap, picker_cap
+        assert "│" not in picker_cap, picker_cap
+        tmux("send-keys", "-t", f"={sess}:Home", "Escape")
+        for _ in range(30):
             if "[按需启动]" in tmux("capture-pane", "-p", "-t", f"={sess}:Home").stdout:
                 break
             time.sleep(0.05)
-        tmux("select-window", "-t", f"={sess}:Home")
         tmux("send-keys", "-t", f"={sess}:Home", "Enter")
         ok_agy = False
         for _ in range(40):
@@ -156,7 +175,7 @@ def exercise(tmp: Path) -> None:
                 break
             time.sleep(0.05)
         assert ok_agy, "AGY did not start on demand"
-        print("PASS lazy startup and on-demand AGY launch")
+        print("PASS lazy startup, isolation badge, project picker, and on-demand AGY launch")
     finally:
         tmux("kill-server")
 
@@ -263,12 +282,31 @@ finally:
     finally:
         tmux("kill-server")
 
-    # 7. agent-capsule-tokens & bridge.py same:<tag> sync
+    # 7. agent-capsule-tokens & bridge.py same:<tag> sync + 0-token/zero-delta guards
+    run(tok_bin, "--agy-statusline", data=json.dumps({
+        "session_id": "t-agy-empty", "model": "Gemini",
+        "workspace": {"current_dir": str(project)},
+        "context_window": {"total_input_tokens": 0, "total_output_tokens": 0},
+    }))
+    sess_file = state / "token-sessions.json"
+    if sess_file.exists():
+        assert "agy:t-agy-empty" not in json.loads(sess_file.read_text(encoding="utf-8"))
     run(tok_bin, "--agy-statusline", data=json.dumps({
         "session_id": "t-agy-1", "model": "Gemini",
         "workspace": {"current_dir": str(project)},
         "context_window": {"total_input_tokens": 1200, "total_output_tokens": 300},
     }))
+    s_before = json.loads(sess_file.read_text(encoding="utf-8"))["agy:t-agy-1"]
+    time.sleep(1.05)
+    run(tok_bin, "--agy-statusline", data=json.dumps({
+        "session_id": "t-agy-1", "title": "Renamed Title", "model": "Gemini",
+        "workspace": {"current_dir": str(project)},
+        "context_window": {"total_input_tokens": 1200, "total_output_tokens": 300},
+    }))
+    s_after = json.loads(sess_file.read_text(encoding="utf-8"))["agy:t-agy-1"]
+    assert s_after["title"] == "Renamed Title", s_after
+    assert s_after["last_seen"] == s_before["last_seen"], (s_before, s_after)
+    assert s_after["updates"] == s_before["updates"], (s_before, s_after)
     b1 = run("/usr/bin/python3", "-I", "-B", bridge_py)
     usage1 = next(ln for ln in b1.splitlines() if ln.startswith("usage\t")).split("\t")
     assert usage1[3] != "!" and ":" in usage1[3]
@@ -276,7 +314,7 @@ finally:
     b2 = run("/usr/bin/python3", "-I", "-B", bridge_py, tag)
     usage2 = next(ln for ln in b2.splitlines() if ln.startswith("usage\t")).split("\t")
     assert usage2[3] == f"same:{tag}"
-    print("PASS agent-capsule-tokens and bridge.py same:<tag> sync")
+    print("PASS agent-capsule-tokens guards and bridge.py same:<tag> sync")
 
     # 8. Rollback cleanly removes installed scripts
     install("rollback")
