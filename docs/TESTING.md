@@ -30,3 +30,14 @@
 - `status.py` 状态钩子、重启保留终态/过滤旧启动活跃态、菜单识别与 Codex Command Center / AGY Layer-2 / 正文防误判
 - 隔离 tmux 下的 `choice` 点选、UTF-8 中文简短回复与 Layer-2 拦截
 - `agent-capsule-tokens` 与 `bridge.py` `same:<tag>` 缓存同步
+- `agent-capsule-mobile` 安全鉴权、Cookie、防遍历与原生 App 交互钩子
+- `android/` 原生清单最小权限、无硬编码密钥/隐私、无禁用文案契约检查
+
+## Android APK 构建与 ADB 自检
+
+```bash
+/usr/bin/python3 android/build.py build
+/usr/bin/python3 android/build.py adb-test
+```
+
+`build` 会执行 `apksigner verify --verbose --print-certs`（v1+v2+v3 签名）与 `aapt2 dump badging`（包名、版本、API 级别与最小权限校验）。`adb-test` 会探测已连接的 USB/无线 ADB 设备，执行 `adb reverse tcp:8765 tcp:8765`、`adb install -r`、自动配对拉起并检查 `AndroidRuntime:E` 零崩溃。

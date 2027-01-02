@@ -27,9 +27,17 @@ hooks.json
 # 构建和编辑器产物。保留 wsl/files/bin 中的工作台入口。
 /windows/bin/
 /windows/obj/
+/android/build/
 *.exe
 *.dll
 *.pdb
+*.apk
+*.idsig
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
 *.zip
 *.tar*
 *.py[cod]

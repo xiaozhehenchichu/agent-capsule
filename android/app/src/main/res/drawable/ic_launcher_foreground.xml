@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer obsidian capsule shell strictly within 66dp safe zone [21..87] -->
+    <path
+        android:fillColor="#13161E"
+        android:strokeColor="#6C7690"
+        android:strokeWidth="2.4"
+        android:pathData="M43,33L65,33A21,21 0,0 1,86 54A21,21 0,0 1,65 75L43,75A21,21 0,0 1,22 54A21,21 0,0 1,43 33Z" />
+    <!-- Inner smoked-titanium lens well -->
+    <path
+        android:fillColor="#0D0F16"
+        android:strokeColor="#7682A0"
+        android:strokeAlpha="0.55"
+        android:strokeWidth="1.2"
+        android:pathData="M43,37L65,37A17,17 0,0 1,82 54A17,17 0,0 1,65 71L43,71A17,17 0,0 1,26 54A17,17 0,0 1,43 37Z" />
+    <!-- Left AGY lavender four-point star -->
+    <path
+        android:fillColor="#C4A8FF"
+        android:pathData="M41.5,43.5L44.2,51.3L52,54L44.2,56.7L41.5,64.5L38.8,56.7L31,54L38.8,51.3Z" />
+    <!-- Right Codex cyan terminal chevron and prompt bar -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#7CDAFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M57,47L65,53.5L57,60M64,62.5L74,62.5" />
+    <!-- Emerald live indicator badge with dark cutout halo -->
+    <path
+        android:fillColor="#0B0D12"
+        android:pathData="M78,65A7,7 0,1 1,77.99 65Z" />
+    <path
+        android:fillColor="#3EE0A2"
+        android:pathData="M78,67.2A4.8,4.8 0,1 1,77.99 67.2Z" />
+</vector>

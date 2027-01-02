@@ -369,6 +369,7 @@ finally:
 
         code, hdrs, html = req("GET", "/")
         assert code == 200 and "AgentCapsule" in html and "\u5df2\u56de\u590d" not in html and "\u672c\u8f6e\u56de\u590d\u7ed3\u675f" not in html
+        assert "AgentCapsuleApp" in html and "__acHandleBack" in html and "appCfgBtn" in html and "loginCfgBtn" in html
         assert hdrs.get("x-frame-options") == "DENY" and hdrs.get("x-content-type-options") == "nosniff"
         assert req("GET", "/manifest.webmanifest")[0] == 200
         assert req("GET", "/icon.svg")[0] == 200
@@ -410,6 +411,40 @@ finally:
         except subprocess.TimeoutExpired:
             mob_proc.kill()
         (state / "mobile.pid").unlink(missing_ok=True)
+
+    # 7b. Android native APK source contracts (minimal permissions, zero popups/forbidden wording)
+    import xml.etree.ElementTree as ET
+    android_root = ROOT.parent / "android"
+    manifest_p = android_root / "app" / "src" / "main" / "AndroidManifest.xml"
+    main_java_p = android_root / "app" / "src" / "main" / "java" / "com" / "agentcapsule" / "mobile" / "MainActivity.java"
+    build_py_p = android_root / "build.py"
+    assert manifest_p.is_file() and main_java_p.is_file() and build_py_p.is_file()
+    m_root = ET.fromstring(manifest_p.read_text(encoding="utf-8"))
+    ns = "{http://schemas.android.com/apk/res/android}"
+    assert m_root.attrib.get("package") == "com.agentcapsule.mobile"
+    perms = sorted(el.attrib.get(ns + "name", "") for el in m_root.findall("uses-permission"))
+    assert perms == ["android.permission.ACCESS_NETWORK_STATE", "android.permission.INTERNET"], perms
+    app_el = m_root.find("application")
+    assert app_el is not None and app_el.attrib.get(ns + "allowBackup") == "false"
+    act_el = app_el.find("activity")
+    assert act_el is not None and act_el.attrib.get(ns + "exported") == "true"
+    java_src = main_java_p.read_text(encoding="utf-8")
+    build_src = build_py_p.read_text(encoding="utf-8")
+    assert "AgentCapsuleApp" in java_src and "__acHandleBack" in java_src
+    assert "setAllowFileAccess(false)" in java_src and "setAllowContentAccess(false)" in java_src
+    for bad in (
+        "Alert" + "Dialog",
+        "Message" + "Box",
+        "ShowBalloon" + "Tip",
+        "\u5df2\u56de\u590d",
+        "\u672c\u8f6e\u56de\u590d\u7ed3\u675f",
+        "ai-" + "lab",
+        "18" + "243",
+        "ai-" + "hub",
+    ):
+        assert bad not in java_src, f"forbidden token in MainActivity.java: {bad}"
+        assert bad not in build_src, f"forbidden token in build.py: {bad}"
+    print("PASS android source contracts")
 
     # 8. Rollback cleanly removes installed scripts
     install("rollback")

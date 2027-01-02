@@ -17,10 +17,11 @@
    AGY 抗压缩累计统计、Codex 只读 SQLite 历史回填与 MCP 零重复升级、`Tokens` 交互窗格（含文件指纹缓存与 `15s` SQLite 节流）、`--tmux-status` 快速缓存通道、`token-daily.tsv` 每日归档，以及 Windows 端 **Input/Output/Cache 三段构成条**、**悬停查看每日明细的交互式 7 日堆叠柱状图**。
 4. **安全快捷点选与简短回复**  
    仅在内存中识别终端底部交互菜单（严格过滤普通正文与会话目录列表），支持展开面板点击或 `1-6` 快捷键发送（高危权限 / 信任 / 删除 / 命令项需 **5 秒内二次点击确认**，并附实时倒计时进度条），以及内嵌中文输入栏发送简短回复。
-5. **Android 手机端远程控制（`agent-capsule-mobile`）**  
-   纯 Python 标准库零依赖 PWA 控制台（默认监听 `127.0.0.1:8765`），支持手机浏览器「添加到主屏幕」作为独立应用运行。支持实时监控 AGY/Codex 状态与并发会话、二次确认远程点选、简短指令发送、实时终端画面与方向键/返回/新会话遥控、Token 趋势与净耗/缓存命中率、单项目工作台切换。
+5. **Android 手机端远程控制与原生小应用 APK（`agent-capsule-mobile` + `android/`）**  
+   纯 Python 标准库零依赖 PWA 控制台（默认监听 `127.0.0.1:8765`），并提供纯 Android SDK 原生轻量 APK（**`com.agentcapsule.mobile`，零 Gradle/AndroidX 臃肿依赖，仅申请网络权限**）。支持实时监控 AGY/Codex 状态与并发会话、二次确认远程点选、简短指令发送、实时终端画面与方向键/返回/新会话遥控、Token 趋势与净耗/缓存命中率、单项目工作台切换，原生客户端额外支持一键粘贴配对链接、USB/LAN 自动探测切换、暗色无白屏启动与硬件返回键平滑退回。
    - 256 位随机密钥（`mobile.key`，`0600` 权限）、恒定时间校验、`HttpOnly; SameSite=Strict` 签名 Cookie、防爆破限速（8 次失败 / 60 秒返回 `429`），且**仅开放白名单操作，拒绝任意 Shell 执行**。
-   - 三种接入方式：① **Wi-Fi 局域网**：右键 Windows 托盘开启「手机远程中继 (LAN :8766)」或运行 `windows/mobile-bridge.ps1`；② **USB 直连**：`adb reverse tcp:8765 tcp:8765` 后访问 `http://127.0.0.1:8765/pair?token=<TOKEN>`；③ **异地组网**：经 Tailscale/ZeroTier 等加密内网访问。
+   - 安装包可直接从 [GitHub Releases](https://github.com/xiaozhehenchichu/agent-capsule/releases) 下载 `AgentCapsule.apk`，或本地运行 `/usr/bin/python3 android/build.py build` 一键编译签名。
+   - 三种接入方式：① **Wi-Fi 局域网**：右键 Windows 托盘开启「手机远程中继 (LAN :8766)」或运行 `windows/mobile-bridge.ps1`；② **USB 直连**：`adb reverse tcp:8765 tcp:8765` 后 App 自动探测 `127.0.0.1:8765`（或运行 `android/build.py adb-test` 一键安装配对）；③ **异地组网**：经 Tailscale/ZeroTier 等加密内网访问。
 
 ## 快速开始
 
@@ -48,6 +49,7 @@
 | [`docs/`](docs/) | 安装、配置、回退与测试说明 | [安装指南](docs/INSTALL.md) · [测试指南](docs/TESTING.md) |
 | [`wsl/`](wsl/) | tmux 工作台、Token 记账器、手机 PWA 与桥接脚本 | [agent-capsule](wsl/files/bin/agent-capsule) · [agent-capsule-tokens](wsl/files/bin/agent-capsule-tokens) · [agent-capsule-mobile](wsl/files/bin/agent-capsule-mobile) · [home.py](wsl/files/lib/agent-capsule/home.py) · [status.py](wsl/files/lib/agent-capsule/status.py) · [bridge.py](wsl/files/lib/agent-capsule/bridge.py) |
 | [`windows/`](windows/) | Windows 悬浮胶囊源码、LAN 中继与构建脚本 | [Source.cs](windows/Source.cs) · [Capsule.cs](windows/Capsule.cs) · [mobile-bridge.ps1](windows/mobile-bridge.ps1) · [generate_icon.py](windows/generate_icon.py) · [build.ps1](windows/build.ps1) |
+| [`android/`](android/) | 原生 Android 轻量客户端与零 Gradle 构建脚本 | [MainActivity.java](android/app/src/main/java/com/agentcapsule/mobile/MainActivity.java) · [AndroidManifest.xml](android/app/src/main/AndroidManifest.xml) · [build.py](android/build.py) |
 | [`tests/`](tests/) | 隔离测试套件（WSL + Windows） | [wsl_test.py](tests/wsl_test.py) · [SourceTests.cs](tests/SourceTests.cs) |
 
 ## 安全与隐私

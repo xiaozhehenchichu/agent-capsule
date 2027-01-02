@@ -12,7 +12,7 @@ import tempfile
 HASHES = {
     "bin/agent-capsule": "555b23b9805b2d2b89fc140b5405a9496ed9c85924ff43a37497115c403ace1a",
     "bin/agent-capsule-tokens": "f0f31fdbfdacf40bd76f7ce66c28db63d31f62149f606a03993b8ab0f834fa81",
-    "bin/agent-capsule-mobile": "f94d75594d7cd6482b0b1f75ef194431e6daf64a49b2e160e881fd438277c0c4",
+    "bin/agent-capsule-mobile": "b42aca7d14108a0637aae639a3f7b07dbed44f22bea7cd5b30d75152d27d9ebf",
     "lib/agent-capsule/home.py": "3fc35664123fc6dcdd5533575603cf395a82627e980306bb1bc9ef1f36568949",
     "lib/agent-capsule/status.py": "b1b4a1ebb7be003e929356ff48395a84fa45d3c1a73e188cd7083b9b34104691",
     "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
