@@ -10,11 +10,11 @@ import sys
 import tempfile
 
 HASHES = {
-    "bin/agent-capsule": "555b23b9805b2d2b89fc140b5405a9496ed9c85924ff43a37497115c403ace1a",
+    "bin/agent-capsule": "247b92525b43dcdf0ed79ca7be61a03aabec59b495c953fbe2dfd4ca92f534eb",
     "bin/agent-capsule-tokens": "f0f31fdbfdacf40bd76f7ce66c28db63d31f62149f606a03993b8ab0f834fa81",
-    "bin/agent-capsule-mobile": "b42aca7d14108a0637aae639a3f7b07dbed44f22bea7cd5b30d75152d27d9ebf",
-    "lib/agent-capsule/home.py": "3fc35664123fc6dcdd5533575603cf395a82627e980306bb1bc9ef1f36568949",
-    "lib/agent-capsule/status.py": "b1b4a1ebb7be003e929356ff48395a84fa45d3c1a73e188cd7083b9b34104691",
+    "bin/agent-capsule-mobile": "e8c4504c0ac3b2776a5e1edfb7570086c9d5077c2b5855c12c2c755ba0441a88",
+    "lib/agent-capsule/home.py": "4c711d822340aed2f05701f148efc3df930918d66fe4de91a8c5678ee52c7081",
+    "lib/agent-capsule/status.py": "7a5a1455313736541b8882bff1fbf3973a6456156d1596794aee595943364c7c",
     "lib/agent-capsule/bridge.py": "b251f4a842199d3e50f1f040de4b963d92a40ea8375e7b09611354f77aea7c71"
 }
 ROOT = Path(__file__).resolve().parent / "files"

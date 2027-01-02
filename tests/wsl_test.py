@@ -369,7 +369,7 @@ finally:
 
         code, hdrs, html = req("GET", "/")
         assert code == 200 and "AgentCapsule" in html and "\u5df2\u56de\u590d" not in html and "\u672c\u8f6e\u56de\u590d\u7ed3\u675f" not in html
-        assert "AgentCapsuleApp" in html and "__acHandleBack" in html and "appCfgBtn" in html and "loginCfgBtn" in html
+        assert "AgentCapsuleApp" in html and "__acHandleBack" in html and "appCfgBtn" in html and "loginCfgBtn" in html and "data-spawn-agy" in html
         assert hdrs.get("x-frame-options") == "DENY" and hdrs.get("x-content-type-options") == "nosniff"
         assert req("GET", "/manifest.webmanifest")[0] == 200
         assert req("GET", "/icon.svg")[0] == 200
@@ -386,7 +386,9 @@ finally:
         ch = {"Cookie": cookie_val}
         sc, _, sbody = req("GET", "/api/state", headers=ch)
         sobj = json.loads(sbody)
-        assert sc == 200 and sobj["ok"] and project.name in sobj["projects"] and sobj["tokens"]["ok"]
+        assert sc == 200 and sobj["ok"] and project.name in sobj["projects"] and sobj["tokens"]["ok"] and isinstance(sobj.get("agy_slots"), list)
+        sp_code, _, sp_body = req("POST", "/api/control", {"cmd": "spawn_agy"}, headers=ch)
+        assert sp_code == 200 and json.loads(sp_body)["ok"] and json.loads(sp_body).get("window", "").startswith("AGY")
         scc, _, scbody = req("GET", "/api/screen?tool=AGY", headers=ch)
         assert scc == 200 and json.loads(scbody)["ok"]
         # Reject path traversal and arbitrary commands
@@ -445,6 +447,132 @@ finally:
         assert bad not in java_src, f"forbidden token in MainActivity.java: {bad}"
         assert bad not in build_src, f"forbidden token in build.py: {bad}"
     print("PASS android source contracts")
+
+    # 7c. Multi-AGY keep-alive slots, busy-guard auto-preview protection, and cross-slot status.py routing
+    mp_sock = env["AGENT_CAPSULE_SOCKET"]
+    mp_sess = run(hub, "--detached", str(project)).strip().split("session=", 1)[1].strip()
+    w1 = run(hub, "--spawn-agy", mp_sock, mp_sess, str(project)).strip()
+    w2 = run(hub, "--spawn-agy", mp_sock, mp_sess, str(project)).strip()
+    w3 = run(hub, "--spawn-agy", mp_sock, mp_sess, str(project)).strip()
+    wins_now = run("tmux", "-L", mp_sock, "list-windows", "-t", f"={mp_sess}", "-F", "#{window_name}").splitlines()
+    assert "AGY" in wins_now and "AGY-2" in wins_now and "AGY-3" in wins_now, (wins_now, w1, w2, w3)
+
+    # Busy-guard test in isolated pane: Working section + ◆ title must block auto-preview Enter
+    busy_log = tmp / "busy_preview.log"
+    busy_script = tmp / "busy_agy.py"
+    busy_script.write_text(
+        "import sys, time, tty, termios, select\n"
+        "lines = [\n"
+        "  ' ◆ Agent View  · ● server               │  ◆ Build agent supervision bot',\n"
+        "  '  ▾ Working  1                          │  Working on edits...',\n"
+        "  '  ● Build agent supervision bot     1m  │  esc to cancel',\n"
+        "  '  ▾ Unread  0                           │  body',\n"
+        "  '›   Other idle task                 2m  │  body',\n"
+        "  ' ? all keys · alt+] chat                │  status',\n"
+        "]\n"
+        "if sys.argv[1] == 'idle':\n"
+        "    lines[0] = ' ◆ Agent View  · ● server               │  ◆ Finished old task'\n"
+        "    lines[2] = '  ● Build agent supervision bot     1m  │  idle'\n"
+        "sys.stdout.write('\\x1b[2J\\x1b[H' + '\\r\\n'.join(lines) + '\\r\\n')\n"
+        "sys.stdout.flush()\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "tty.setraw(fd)\n"
+        "try:\n"
+        "    end = time.time() + 4.0\n"
+        "    while time.time() < end:\n"
+        "        r, _, _ = select.select([fd], [], [], 0.1)\n"
+        "        if r:\n"
+        "            b = sys.stdin.buffer.read1(32)\n"
+        "            with open(sys.argv[2], 'ab') as fh: fh.write(b)\n"
+        "finally:\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+        encoding="utf-8",
+    )
+    bp_id = run("tmux", "-L", mp_sock, "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={mp_sess}:", "-n", "AGY-4", f"python3 {busy_script} busy {busy_log}").strip()
+    run("tmux", "-L", mp_sock, "resize-window", "-t", f"={mp_sess}:AGY-4", "-x", "120", "-y", "28")
+    run("tmux", "-L", mp_sock, "select-window", "-t", f"={mp_sess}:AGY-4")
+    time.sleep(0.25)
+    run(hub, "--preview-sync", mp_sock, mp_sess, "AGY-4", bp_id, "120")
+    got_busy = busy_log.read_bytes() if busy_log.exists() else b""
+    assert b"\r" not in got_busy and b"\n" not in got_busy, f"busy guard failed: {got_busy!r}"
+
+    idle_log = tmp / "idle_preview.log"
+    ip_id = run("tmux", "-L", mp_sock, "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={mp_sess}:", "-n", "AGY-5", f"python3 {busy_script} idle {idle_log}").strip()
+    run("tmux", "-L", mp_sock, "resize-window", "-t", f"={mp_sess}:AGY-5", "-x", "120", "-y", "28")
+    run("tmux", "-L", mp_sock, "select-window", "-t", f"={mp_sess}:AGY-5")
+    time.sleep(0.25)
+    run(hub, "--preview-sync", mp_sock, mp_sess, "AGY-5", ip_id, "120")
+    got_idle = idle_log.read_bytes() if idle_log.exists() else b""
+    assert b"\r" in got_idle or b"\n" in got_idle, f"idle preview should send Enter, got: {got_idle!r}"
+
+    # Multi-AGY status.py snapshot + exact hash routing to AGY-2 while AGY has no prompt
+    prompt_log = tmp / "agy2_prompt.log"
+    prompt_script = tmp / "agy2_prompt.py"
+    prompt_script.write_text(
+        "import sys, time, tty, termios, select\n"
+        "sys.stdout.write('\\x1b[2J\\x1b[HAllow running build script?\\r\\n› 1. Allow once\\r\\n  2. Cancel\\r\\n↑/↓ to navigate · Enter to confirm\\r\\n')\n"
+        "sys.stdout.flush()\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "tty.setraw(fd)\n"
+        "try:\n"
+        "    end = time.time() + 5.0\n"
+        "    while time.time() < end:\n"
+        "        r, _, _ = select.select([fd], [], [], 0.1)\n"
+        "        if r:\n"
+        "            b = sys.stdin.buffer.read1(32)\n"
+        "            with open(sys.argv[1], 'ab') as fh: fh.write(b)\n"
+        "finally:\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+        encoding="utf-8",
+    )
+    run("tmux", "-L", mp_sock, "respawn-pane", "-k", "-t", f"={mp_sess}:AGY-2", "/usr/bin/python3", str(prompt_script), str(prompt_log))
+    spec_st = importlib.util.spec_from_file_location("st_mod_multi", str(status_py))
+    st_mod = importlib.util.module_from_spec(spec_st)
+    spec_st.loader.exec_module(st_mod)
+    assert st_mod.AGY_WIN_RE.fullmatch("AGY") and st_mod.AGY_WIN_RE.fullmatch("AGY-6") and not st_mod.AGY_WIN_RE.fullmatch("AGY-7")
+    p_a1 = run("tmux", "-L", mp_sock, "display-message", "-p", "-t", f"={mp_sess}:AGY", "#{pane_id}").strip()
+    p_a2 = run("tmux", "-L", mp_sock, "display-message", "-p", "-t", f"={mp_sess}:AGY-2", "#{pane_id}").strip()
+    time.sleep(0.25)
+    orig_find = st_mod._find_agent_panes_all
+    orig_sock = st_mod._tmux_sock
+    orig_tmpdir = os.environ.get("TMUX_TMPDIR")
+    os.environ["TMUX_TMPDIR"] = env["TMUX_TMPDIR"]
+    st_mod._find_agent_panes_all = lambda sock=None: {"AGY": [p_a1, p_a2]}
+    st_mod._tmux_sock = lambda: mp_sock
+    try:
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            st_mod.snapshot()
+        snap_out = buf.getvalue()
+        plines = [ln for ln in snap_out.splitlines() if ln.startswith("prompt\tAGY\t")]
+        assert len(plines) == 1, snap_out
+        phash = plines[0].split("\t")[2]
+        buf2 = io.StringIO()
+        old_stdin = __import__("sys").stdin
+        class _FakeStdin:
+            buffer = io.BytesIO(json.dumps({"tool": "AGY", "action": "choice", "hash": phash, "index": 0}).encode("utf-8"))
+        __import__("sys").stdin = _FakeStdin()
+        try:
+            with contextlib.redirect_stdout(buf2):
+                st_mod.send_action()
+        finally:
+            __import__("sys").stdin = old_stdin
+        res2 = json.loads(buf2.getvalue().strip())
+        assert res2.get("ok") is True, res2
+        time.sleep(0.2)
+        sent_bytes = prompt_log.read_bytes() if prompt_log.exists() else b""
+        assert b"\r" in sent_bytes or b"\n" in sent_bytes, f"AGY-2 did not receive choice Enter: {sent_bytes!r}"
+    finally:
+        st_mod._find_agent_panes_all = orig_find
+        st_mod._tmux_sock = orig_sock
+        if orig_tmpdir is None:
+            os.environ.pop("TMUX_TMPDIR", None)
+        else:
+            os.environ["TMUX_TMPDIR"] = orig_tmpdir
+    print("PASS multi-AGY slots, busy-guard auto-preview protection, and cross-slot status.py routing")
 
     # 8. Rollback cleanly removes installed scripts
     install("rollback")

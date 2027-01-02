@@ -11,7 +11,14 @@ ITEMS = (
     ("QUIT", "暂离工作台，后台继续"),
 )
 STATUS_FILE_RE = re.compile(r"^(Codex|AGY)-([0-9a-f]{16})\.json$")
+AGY_WIN_RE = re.compile(r"^AGY(?:-[2-6])?$")
 ACTIVE_STATES = {"working", "pending"}
+
+
+def agy_windows(wins_now):
+    def _key(w):
+        return (0 if w == "AGY" else int(w.split("-", 1)[1]))
+    return sorted((w for w in wins_now if AGY_WIN_RE.fullmatch(w)), key=_key)
 
 
 def tmux(*args):
@@ -205,12 +212,14 @@ def make_prop_bar(agy_val, cdx_val, width=14):
 
 
 def format_status_badge(tool, wins_now, states_map):
-    running = tool in wins_now
+    agy_wins = agy_windows(wins_now) if tool == "AGY" else []
+    running = bool(agy_wins) if tool == "AGY" else (tool in wins_now)
+    run_tag = f"[{len(agy_wins)} 窗格保活]" if len(agy_wins) >= 2 else "[运行中]"
     info = states_map.get(tool)
     if not running:
         return ("◌ [按需启动]", "dim")
     if not info:
-        return ("○ 空闲 [运行中]", "dim")
+        return (f"○ 空闲 {run_tag}", "dim")
     st, ts = info
     hhmm = ""
     if ts > 1_600_000_000:
@@ -219,15 +228,15 @@ def format_status_badge(tool, wins_now, states_map):
         except (OSError, ValueError, OverflowError):
             hhmm = ""
     if st == "working":
-        return ("● 执行中 [运行中]", "blue")
+        return (f"● 执行中 {run_tag}", "blue")
     if st == "pending":
-        return ("◆ 等待中 [运行中]", "gold")
+        return (f"◆ 等待中 {run_tag}", "gold")
     if st == "reply":
-        return (f"✓ 已完成{hhmm} [运行中]", "green")
+        return (f"✓ 已完成{hhmm} {run_tag}", "green")
     if st in ("error", "interrupted"):
         label = "异常" if st == "error" else "已中断"
-        return (f"! {label}{hhmm} [运行中]", "red")
-    return ("○ 空闲 [运行中]", "dim")
+        return (f"! {label}{hhmm} {run_tag}", "red")
+    return (f"○ 空闲 {run_tag}", "dim")
 
 
 def main(scr):
@@ -280,6 +289,9 @@ def main(scr):
     command = None
     picking_project = False
     mobile_view = False
+    agy_slots_view = False
+    slot_rows = []
+    slot_idx = 0
     mobile_lines = []
     mobile_running = False
     proj_list = []
@@ -404,6 +416,63 @@ def main(scr):
         except (OSError, subprocess.TimeoutExpired):
             return False
 
+    def spawn_agy_slot():
+        nonlocal wins_now
+        tmux_env = os.environ.get("TMUX", "")
+        sock = os.path.basename(tmux_env.split(",", 1)[0]) if tmux_env else "agent-capsule"
+        legacy = os.path.join(os.path.expanduser("~"), ".local", "bin", "agent-capsule")
+        try:
+            r = subprocess.run(
+                [legacy, "--spawn-agy", sock, session, str(here)],
+                capture_output=True, text=True, timeout=6,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "新建独立 AGY 窗格超时。"
+        if r.returncode == 3 or "MAX_REACHED" in r.stdout:
+            return "已达独立 AGY 窗格上限（6 个）。"
+        slot = ""
+        for ln in r.stdout.splitlines():
+            if ln.startswith("window="):
+                slot = ln.split("=", 1)[1].strip()
+                break
+        if r.returncode != 0 or not slot:
+            return "新建独立 AGY 窗格失败。"
+        wins_now = open_windows()
+        if tmux("select-window", "-t", "=" + session + ":" + slot).returncode != 0:
+            return f"已创建 {slot}，但切换失败。"
+        return f"已打开独立保活窗格 {slot}"
+
+    def list_agy_slot_details():
+        items = []
+        for w in agy_windows(open_windows()):
+            cap = tmux("capture-pane", "-p", "-t", "=" + session + ":" + w).stdout
+            lines = cap.splitlines()
+            rtitle = ""
+            rparts = []
+            bl = ""
+            non_empty = [ln for ln in lines if ln.strip()]
+            if non_empty:
+                bl = "\n".join(ln.split("│", 1)[0] for ln in non_empty[-3:])
+            for ln in lines:
+                if "│" in ln:
+                    rp = ln.split("│", 1)[1].strip()
+                    rparts.append(rp)
+                    if not rtitle and rp.startswith("◆"):
+                        rtitle = re.sub(r"^◆\s*", "", rp).strip()
+            rtext = "\n".join(rparts) if rparts else cap
+            if re.search(r"allow once|always allow|waiting for approval|tool confirmation", rtext, re.I):
+                st_lbl, st_key = "◆ 待确认", "gold"
+            elif re.search(r"esc to cancel|esc to stop|esc to interrupt|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", rtext, re.I):
+                st_lbl, st_key = "● 运行中", "blue"
+            elif not rtitle and re.search(r"(?:alt|option)\+\]\s+(?:chat|split)", bl, re.I):
+                st_lbl, st_key = "· 列表页", "dim"
+            else:
+                st_lbl, st_key = "○ 空闲", "dim"
+            if len(rtitle) > 48:
+                rtitle = rtitle[:47].rstrip() + "…"
+            items.append((w, st_lbl, st_key, rtitle or "(未选择会话)"))
+        return items
+
     def new_session_for(name):
         if name not in ("AGY", "Codex"):
             return "请先选中 AGY 或 Codex，再按 n / Ctrl+n 新增会话。"
@@ -460,7 +529,9 @@ def main(scr):
         brand = " ◆ AgentCapsule "
         put(0, 1, brand, attrs["brand"])
         active_cnt = sum(1 for t in ("AGY", "Codex") if t in wins_now)
-        clock_s = f"{active_cnt}/2 运行 · " + datetime.datetime.now().strftime("%H:%M")
+        agy_n = len(agy_windows(wins_now))
+        agy_tag = f" (AGY×{agy_n})" if agy_n >= 2 else ""
+        clock_s = f"{active_cnt}/2 运行{agy_tag} · " + datetime.datetime.now().strftime("%H:%M")
         path_txt = f"/  工作台   {short}"
         path_x = 1 + text_cells(brand) + 2
         put(0, path_x, path_txt, attrs["dim"])
@@ -506,6 +577,27 @@ def main(scr):
             first = 2
         else:
             first = 1
+
+        if agy_slots_view:
+            put(first, 1, "独立 AGY 保活窗格 (每窗格独立保活自动审批流)", attrs["title"])
+            list_first = first + 1
+            if not slot_rows:
+                put(list_first, 1, "  当前未打开任何 AGY 窗格，按 a 立即新建。", attrs["dim"])
+            else:
+                s_count = max(1, min(len(slot_rows), rows - list_first - 3))
+                s_start = min(max(slot_idx - s_count + 1, 0), max(0, len(slot_rows) - s_count))
+                for sj in range(s_start, s_start + s_count):
+                    wname, st_lbl, st_key, rtitle = slot_rows[sj]
+                    row_y = list_first + sj - s_start
+                    sel = (slot_idx == sj)
+                    line_s = f"{'▶' if sel else ' '} [{sj + 1}] {wname:<6} {st_lbl}  {rtitle}"
+                    put(row_y, 1, line_s, attrs["picked"] if sel else attrs[st_key])
+            if rows >= 6:
+                put(rows - 3, 1, "─" * rule_w, attrs["dim"])
+            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6/Enter 跳转 · a 新开AGY窗格 · r 刷新 · Esc/q/w 返回", attrs["title"])
+            put(rows - 1, 1, "说明：不同并发任务分居独立 AGY 窗格，切窗口不会断开自动审批流", attrs["dim"])
+            scr.refresh()
+            return
 
         if mobile_view:
             put(first, 1, "手机远程控制 (Android PWA · 密钥配对)", attrs["title"])
@@ -575,11 +667,11 @@ def main(scr):
             put(rows - 2, 1, command + " ▌", attrs["title"])
             put(rows - 1, 1, "Enter 确认  ·  Esc 取消", attrs["dim"])
         else:
-            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · p 切项目 · m 手机远程 · r 刷新 · n 新会话 · Ctrl+q 暂离", attrs["title"])
+            put(rows - 2, 1, message or "↑↓/j/k · 1-6 直达 · a 新AGY窗格 · w 窗格 · p 切项目 · m 手机 · n 新会话 · Ctrl+q 暂离", attrs["title"])
             put(
                 rows - 1,
                 1,
-                "AGY/Codex：↑↓ 自动预览右侧对话(Ctrl+b P 开关) · Ctrl+q 返回 · Ctrl+b T Tokens",
+                "AGY/Codex：↑↓ 自动预览(运行中防断流 · Ctrl+b P) · Ctrl+b A 独立AGY · Ctrl+q 返回",
                 attrs["dim"],
             )
         scr.refresh()
@@ -619,6 +711,36 @@ def main(scr):
                     command = command[:-1]
             elif isinstance(key, str) and key.isprintable() and len(command) < 40:
                 command += key
+            continue
+        if agy_slots_view:
+            if key in ("\x1b", "\x03", "q", "Q", "w", "W"):
+                agy_slots_view = False
+                message = ""
+            elif key in (curses.KEY_UP, curses.KEY_LEFT, "k", "K"):
+                if slot_rows:
+                    slot_idx = (slot_idx - 1) % len(slot_rows)
+            elif key in (curses.KEY_DOWN, curses.KEY_RIGHT, "j", "J"):
+                if slot_rows:
+                    slot_idx = (slot_idx + 1) % len(slot_rows)
+            elif key in ("a", "A"):
+                message = spawn_agy_slot()
+                slot_rows = list_agy_slot_details()
+                agy_slots_view = False
+            elif key in ("r", "R"):
+                wins_now = open_windows()
+                slot_rows = list_agy_slot_details()
+                message = f"已刷新 ({datetime.datetime.now().strftime('%H:%M:%S')})"
+            elif isinstance(key, str) and key in "123456" and int(key) - 1 < len(slot_rows):
+                slot_idx = int(key) - 1
+                wname = slot_rows[slot_idx][0]
+                agy_slots_view = False
+                if tmux("select-window", "-t", "=" + session + ":" + wname).returncode != 0:
+                    message = f"无法切换到 {wname}"
+            elif key in ("\n", "\r", curses.KEY_ENTER) and slot_rows:
+                wname = slot_rows[slot_idx][0]
+                agy_slots_view = False
+                if tmux("select-window", "-t", "=" + session + ":" + wname).returncode != 0:
+                    message = f"无法切换到 {wname}"
             continue
         if mobile_view:
             if key in ("\x1b", "\x03", "q", "Q", "m", "M"):
@@ -666,6 +788,13 @@ def main(scr):
                         proj_idx = pk
                         break
                 picking_project = True
+        elif key in ("a", "A"):
+            message = spawn_agy_slot()
+        elif key in ("w", "W"):
+            wins_now = open_windows()
+            slot_rows = list_agy_slot_details()
+            slot_idx = 0
+            agy_slots_view = True
         elif key in ("m", "M"):
             message = run_mobile_cmd("status")
             mobile_view = True

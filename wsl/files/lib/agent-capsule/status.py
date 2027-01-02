@@ -9,6 +9,7 @@ STATES = {"working", "reply", "pending", "interrupted", "error", "ended"}
 ACTIVE_STATES = {"working", "pending"}
 ID = re.compile(r"[A-Za-z0-9_-]{1,120}")
 FILE = re.compile(r"(Codex|AGY)-([0-9a-f]{16})\.json")
+AGY_WIN_RE = re.compile(r"^AGY(?:-[2-6])?$")
 SOCK_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 PANE_RE = re.compile(r"^%[0-9]+$")
 HASH_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -84,7 +85,7 @@ def _tmux_sock():
     return sock
 
 
-def _find_agent_panes(sock=None):
+def _find_agent_panes_all(sock=None):
     sock = sock or _tmux_sock()
     try:
         r = subprocess.run(
@@ -95,7 +96,7 @@ def _find_agent_panes(sock=None):
                 "list-panes",
                 "-a",
                 "-F",
-                "#{session_attached}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
+                "#{session_attached}|#{window_active}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
             ],
             capture_output=True,
             text=True,
@@ -108,27 +109,41 @@ def _find_agent_panes(sock=None):
     candidates = {}
     for raw in r.stdout.splitlines():
         parts = raw.split("|")
-        if len(parts) != 6:
+        if len(parts) != 7:
             continue
-        att_s, act_s, pane_id, win, dead, cmd = parts
+        att_s, wact_s, act_s, pane_id, win, dead, cmd = parts
         if dead != "0" or not PANE_RE.fullmatch(pane_id):
             continue
-        if (win, cmd) not in {("Codex", "codex"), ("AGY", "agy")}:
+        if AGY_WIN_RE.fullmatch(win) and cmd == "agy":
+            tool = "AGY"
+            slot_ord = 0 if win == "AGY" else int(win.split("-", 1)[1])
+        elif (win, cmd) == ("Codex", "codex"):
+            tool = "Codex"
+            slot_ord = 0
+        else:
             continue
         try:
             att = int(att_s)
         except ValueError:
             att = 0
         try:
+            wact = int(wact_s)
+        except ValueError:
+            wact = 0
+        try:
             act = int(act_s)
         except ValueError:
             act = 0
-        candidates.setdefault(win, []).append((-att, -act, pane_id))
+        candidates.setdefault(tool, []).append((-att, -wact, -act, slot_ord, pane_id))
     picked = {}
-    for win, items in candidates.items():
+    for tool, items in candidates.items():
         items.sort()
-        picked[win] = items[0][2]
+        picked[tool] = [item[4] for item in items]
     return picked
+
+
+def _find_agent_panes(sock=None):
+    return {tool: p_list[0] for tool, p_list in _find_agent_panes_all(sock).items() if p_list}
 
 
 def _capture_pane(sock, pane_id):
@@ -476,11 +491,11 @@ def _prune_stale(now_ts, max_age_s=30 * 86400):
 
 def snapshot():
     sock = _tmux_sock()
-    panes = _find_agent_panes(sock)
+    panes_all = _find_agent_panes_all(sock)
     now = int(time.time())
     print("AGENTCAPSULE1")
     for agent in sorted(AGENTS):
-        print(f"panel\t{agent}\t{int(agent in panes)}")
+        print(f"panel\t{agent}\t{int(bool(panes_all.get(agent)))}")
     latest = []
     if STATE.is_dir():
         for p in STATE.iterdir():
@@ -511,20 +526,36 @@ def snapshot():
         print(f"event\t{agent}\t{key[:8]}\t{state}\t{ts}")
 
     for agent in sorted(AGENTS):
-        pane_id = panes.get(agent)
-        if not pane_id:
+        p_list = panes_all.get(agent) or []
+        if not p_list:
             continue
-        screen = _capture_pane(sock, pane_id)
-        if screen is None:
+        chosen = None
+        first_seen = None
+        first_ready = None
+        for pane_id in p_list:
+            screen = _capture_pane(sock, pane_id)
+            if screen is None:
+                continue
+            view = _extract_active_view(screen, agent)
+            pr = parse_prompt(screen, agent)
+            if view["in_welcome"]:
+                ready_ok, reason = 0, "welcome"
+            elif view["in_layer2"] and pr is None:
+                ready_ok, reason = 0, "layer2"
+            else:
+                ready_ok, reason = 1, "ok"
+            cand = (ready_ok, reason, pr)
+            if first_seen is None:
+                first_seen = cand
+            if pr is not None:
+                chosen = cand
+                break
+            if ready_ok == 1 and first_ready is None:
+                first_ready = cand
+        picked = chosen or first_ready or first_seen
+        if picked is None:
             continue
-        view = _extract_active_view(screen, agent)
-        pr = parse_prompt(screen, agent)
-        if view["in_welcome"]:
-            ready_ok, reason = 0, "welcome"
-        elif view["in_layer2"] and pr is None:
-            ready_ok, reason = 0, "layer2"
-        else:
-            ready_ok, reason = 1, "ok"
+        ready_ok, reason, pr = picked
         print(f"ready\t{agent}\t{ready_ok}\t{reason}")
         if pr is not None:
             risky = 1 if pr["risky"] else 0
@@ -568,19 +599,20 @@ def send_action():
         return
 
     sock = _tmux_sock()
-    panes = _find_agent_panes(sock)
-    pane_id = panes.get(tool)
-    if not pane_id:
+    panes_all = _find_agent_panes_all(sock)
+    p_list = panes_all.get(tool) or []
+    if not p_list:
         _emit_result(False, f"{tool} 窗格未打开或已退出", "pane_missing")
         return
 
-    screen = _capture_pane(sock, pane_id)
-    if screen is None:
+    scanned = []
+    for pid in p_list:
+        sc = _capture_pane(sock, pid)
+        if sc is not None:
+            scanned.append((pid, _extract_active_view(sc, tool), parse_prompt(sc, tool)))
+    if not scanned:
         _emit_result(False, f"无法读取 {tool} 终端状态", "capture_failed")
         return
-
-    view = _extract_active_view(screen, tool)
-    pr = parse_prompt(screen, tool)
 
     try:
         if action == "choice":
@@ -592,9 +624,11 @@ def send_action():
             if type(req_idx) is not int or req_idx < 0:
                 _emit_result(False, "选项编号无效", "bad_index")
                 return
-            if pr is None or pr["hash"] != req_hash or req_idx >= len(pr["options"]):
+            hit = next(((pid, pr) for pid, _vw, pr in scanned if pr is not None and pr["hash"] == req_hash), None)
+            if hit is None or req_idx >= len(hit[1]["options"]):
                 _emit_result(False, "选项已变化，已自动刷新", "stale_prompt")
                 return
+            pane_id, pr = hit
             opt = pr["options"][req_idx]
             if pr["mode"] == "cursor":
                 delta = req_idx - pr["cur"]
@@ -616,10 +650,11 @@ def send_action():
             if not isinstance(req_hash, str) or not HASH_RE.fullmatch(req_hash):
                 _emit_result(False, "选项校验失败", "bad_hash")
                 return
-            if pr is None or pr["hash"] != req_hash:
+            hit = next((pid for pid, _vw, pr in scanned if pr is not None and pr["hash"] == req_hash), None)
+            if hit is None:
                 _emit_result(False, "选项已变化，已自动刷新", "stale_prompt")
                 return
-            _tmux_send(sock, pane_id, "Escape")
+            _tmux_send(sock, hit, "Escape")
             _emit_result(True, "已取消当前选择")
             return
 
@@ -635,18 +670,22 @@ def send_action():
         if len(clean) > 500:
             _emit_result(False, "简短回复最多 500 字", "text_too_long")
             return
-        if view["in_welcome"]:
-            _emit_result(False, "请先在 WSL 中完成登录或选择会话", "welcome_screen")
+        ready_hit = next(
+            (pid for pid, vw, pr in scanned if not vw["in_welcome"] and not vw["in_layer2"] and pr is None),
+            None,
+        )
+        if ready_hit is None:
+            _pane0, view, pr = scanned[0]
+            if view["in_welcome"]:
+                _emit_result(False, "请先在 WSL 中完成登录或选择会话", "welcome_screen")
+            elif view["in_layer2"]:
+                _emit_result(False, f"{tool} 当前停在会话列表，请先进入对话", "layer2_focused")
+            else:
+                _emit_result(False, "当前有待选项，请先在上方点击选择", "prompt_active")
             return
-        if view["in_layer2"]:
-            _emit_result(False, f"{tool} 当前停在会话列表，请先进入对话", "layer2_focused")
-            return
-        if pr is not None:
-            _emit_result(False, "当前有待选项，请先在上方点击选择", "prompt_active")
-            return
-        _tmux_send(sock, pane_id, "-l", "--", clean)
+        _tmux_send(sock, ready_hit, "-l", "--", clean)
         time.sleep(0.08)
-        _tmux_send(sock, pane_id, "Enter")
+        _tmux_send(sock, ready_hit, "Enter")
         _emit_result(True, f"已发送到 {tool}")
     except (OSError, subprocess.TimeoutExpired, RuntimeError):
         _emit_result(False, f"发送到 {tool} 失败", "send_failed")

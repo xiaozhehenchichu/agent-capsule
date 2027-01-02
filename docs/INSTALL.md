@@ -12,7 +12,7 @@
 ```
 
 安装内容：
-- `~/.local/bin/agent-capsule`：按需工作台入口（`AGENT_CAPSULE_EAGER_AGENTS=0` 默认懒启动，设为 `1` 可预启动 `AGY` / `Codex`）
+- `~/.local/bin/agent-capsule`：按需工作台入口（`AGENT_CAPSULE_EAGER_AGENTS=0` 默认懒启动，设为 `1` 可预启动 `AGY` / `Codex`；`AGENT_CAPSULE_PREVIEW_PROTECT_BUSY=1` 默认开启 AGY 运行中自动预览防断流保护；支持 `Ctrl+b A` 与首页 `a`/`w` 管理多达 6 个独立 AGY 保活窗格）
 - `~/.local/bin/agent-capsule-tokens`：Token 记账与统计插件
 - `~/.local/bin/agent-capsule-mobile`：手机端远程控制与监测服务（默认监听 `127.0.0.1:8765`）
 - `~/.local/lib/agent-capsule/home.py`：单列 `Home` 面板（含实时 Token 条、单项目隔离与手机远程入口）

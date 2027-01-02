@@ -55,6 +55,7 @@ MAX_BODY = 8192
 
 SOCK_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 PANE_RE = re.compile(r"^%[0-9]+$")
+AGY_WIN_RE = re.compile(r"^AGY(?:-[2-6])?$")
 PROJ_RE = re.compile(r"^[^/\\\x00.][^/\\\x00]{0,120}$")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ALLOWED_KEYS = {"Up", "Down", "Enter", "Escape"}
@@ -304,37 +305,61 @@ def _find_panes() -> dict[str, str]:
             "list-panes",
             "-a",
             "-F",
-            "#{session_attached}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
+            "#{session_attached}|#{window_active}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
             timeout=1.0,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if r.returncode != 0:
         return {}
-    candidates: dict[str, list[tuple[int, int, str]]] = {}
+    candidates: dict[str, list[tuple[int, int, int, int, str]]] = {}
     for raw in r.stdout.splitlines():
         parts = raw.split("|")
-        if len(parts) != 6:
+        if len(parts) != 7:
             continue
-        att_s, act_s, pane_id, win, dead, cmd = parts
+        att_s, wact_s, act_s, pane_id, win, dead, cmd = parts
         if dead != "0" or not PANE_RE.fullmatch(pane_id):
             continue
-        if (win, cmd) not in {("Codex", "codex"), ("AGY", "agy")}:
+        if AGY_WIN_RE.fullmatch(win) and cmd == "agy":
+            tool = "AGY"
+            slot_ord = 0 if win == "AGY" else int(win.split("-", 1)[1])
+        elif (win, cmd) == ("Codex", "codex"):
+            tool = "Codex"
+            slot_ord = 0
+        else:
             continue
         try:
             att = int(att_s)
         except ValueError:
             att = 0
         try:
+            wact = int(wact_s)
+        except ValueError:
+            wact = 0
+        try:
             act = int(act_s)
         except ValueError:
             act = 0
-        candidates.setdefault(win, []).append((-att, -act, pane_id))
+        candidates.setdefault(tool, []).append((-att, -wact, -act, slot_ord, pane_id))
     out: dict[str, str] = {}
-    for win, items in candidates.items():
+    for tool, items in candidates.items():
         items.sort()
-        out[win] = items[0][2]
+        out[tool] = items[0][4]
     return out
+
+
+def _list_agy_windows(sess: str) -> list[str]:
+    if not sess:
+        return []
+    try:
+        r = _tmux("list-windows", "-t", f"={sess}", "-F", "#{window_name}", timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    found = [ln.strip() for ln in r.stdout.splitlines() if AGY_WIN_RE.fullmatch(ln.strip())]
+    found.sort(key=lambda w: 0 if w == "AGY" else int(w.split("-", 1)[1]))
+    return found
 
 
 def _active_session() -> tuple[str, str]:
@@ -547,6 +572,48 @@ def _exec_control(body: dict[str, Any]) -> dict[str, Any]:
     cmd = str(body.get("cmd") or "")
     sock = hub_socket()
     lb = legacy_bin()
+    if cmd == "spawn_agy":
+        sess, spath = _active_session()
+        if not sess:
+            proj = str(work_root())
+            try:
+                rd = subprocess.run(
+                    [lb, "--detached", proj],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, **{ENV_SOCKET: sock}),
+                    timeout=8.0,
+                )
+                for ln in rd.stdout.splitlines():
+                    if ln.startswith("session="):
+                        sess = ln.split("=", 1)[1].strip()
+                        spath = proj
+                        break
+            except (OSError, subprocess.TimeoutExpired):
+                return {"ok": False, "message": "工作台启动失败"}
+        if not sess:
+            return {"ok": False, "message": "未找到工作台会话"}
+        target_path = spath if spath and os.path.isdir(spath) else str(work_root())
+        try:
+            r = subprocess.run(
+                [lb, "--spawn-agy", sock, sess, target_path, "--switch"],
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+            )
+            if r.returncode == 3 or "MAX_REACHED" in r.stdout:
+                return {"ok": False, "message": "已达独立 AGY 窗格上限 (6 个)"}
+            if r.returncode != 0:
+                return {"ok": False, "message": "新建 AGY 窗格失败"}
+            slot = ""
+            for ln in r.stdout.splitlines():
+                if ln.startswith("window="):
+                    slot = ln.split("=", 1)[1].strip()
+                    break
+            return {"ok": True, "window": slot, "message": f"已开启独立保活窗格 {slot or 'AGY'}"}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "message": "新建 AGY 窗格超时"}
+
     if cmd == "launch":
         tool = str(body.get("tool") or "")
         if tool not in ("AGY", "Codex"):
@@ -915,14 +982,15 @@ function render(s){
   document.getElementById("connDot").classList.remove("off");
   document.getElementById("connTxt").textContent="已连接";
   const snap=s.snapshot||{panels:{},events:[],prompts:{},active_count:{}};
+  const agySlots=s.agy_slots||[];
   const tiles=["AGY","Codex"].map(t=>{
     const open=!!snap.panels[t],ac=snap.active_count[t]||0,pr=snap.prompts[t],ev=latestEv(snap.events,t);
-    let label=open?"空闲":"按需",cls="idle",sub=open?"运行中":"点击启动";
+    let label=open?"空闲":"按需",cls="idle",sub=open?(t==="AGY"&&agySlots.length>=2?agySlots.length+" 窗格保活":"运行中"):"点击启动";
     if(pr){label="待选择";cls="warn";sub=pr.options.length+" 个待选项"}
-    else if(ac>=2&&ev&&(ev.state==="working"||ev.state==="pending")){label=ac+" 并发";cls=ev.state==="pending"?"warn":"work";sub=ac+" 个独立会话并行"}
-    else if(ev&&ST[ev.state]){label=ST[ev.state][0];cls=ST[ev.state][1];sub="#"+ev.id+" · "+ftime(ev.epoch)}
+    else if(ac>=2&&ev&&(ev.state==="working"||ev.state==="pending")){label=ac+" 并发";cls=ev.state==="pending"?"warn":"work";sub=t==="AGY"&&agySlots.length>=2?agySlots.length+" 窗格保活":(ac+" 个独立会话并行")}
+    else if(ev&&ST[ev.state]){label=ST[ev.state][0];cls=ST[ev.state][1];sub=t==="AGY"&&agySlots.length>=2?(agySlots.length+" 窗格保活 · #"+ev.id):("#"+ev.id+" · "+ftime(ev.epoch))}
     const sel=curTool===t?(" sel"+(t==="Codex"?" cdx":"")):"";
-    const actBtn=open?`<span class="conn">运行中</span>`:`<button class="mini-btn" data-launch="${t}">启动</button>`;
+    const actBtn=open?(t==="AGY"?`<button class="mini-btn" data-spawn-agy="1">+窗格</button>`:`<span class="conn">运行中</span>`):`<button class="mini-btn" data-launch="${t}">启动</button>`;
     return `<div class="card tile${sel}" data-pick="${t}"><div class="trow"><span class="tname" style="color:var(${t==="AGY"?"--agy":"--cdx"})">${t}</span><span class="pill ${cls}">${esc(label)}</span></div><div class="tmeta"><span>${esc(sub)}</span>${actBtn}</div></div>`;
   }).join("");
   document.getElementById("tiles").innerHTML=tiles;
@@ -980,6 +1048,8 @@ function renderProjects(list,active){
   }).join("");
 }
 document.addEventListener("click",async e=>{
+  const sa=e.target.closest("[data-spawn-agy]");
+  if(sa){e.stopPropagation();const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:"spawn_agy"})});toast(r.message||"完成");setTimeout(poll,450);return}
   const launch=e.target.closest("[data-launch]");
   if(launch){e.stopPropagation();const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:"launch",tool:launch.dataset.launch})});toast(r.message||"完成");setTimeout(poll,400);return}
   const pick=e.target.closest("[data-pick]");
@@ -1124,6 +1194,7 @@ class MobileHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "active_session": sess,
                 "active_project": act_proj,
+                "agy_slots": _list_agy_windows(sess),
                 "projects": _list_projects(),
                 "snapshot": _parse_snapshot(),
                 "tokens": _get_tokens_summary(),
