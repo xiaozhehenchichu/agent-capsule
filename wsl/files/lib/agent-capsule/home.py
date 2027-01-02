@@ -279,6 +279,9 @@ def main(scr):
     i = 0
     command = None
     picking_project = False
+    mobile_view = False
+    mobile_lines = []
+    mobile_running = False
     proj_list = []
     proj_idx = 0
     message = ""
@@ -343,6 +346,29 @@ def main(scr):
         else:
             sw = tmux("switch-client", "-t", "=" + target_sess)
         return "" if sw.returncode == 0 else "切换项目工作台失败，请稍后重试。"
+
+    def run_mobile_cmd(action):
+        nonlocal mobile_lines, mobile_running
+        mbin = os.path.join(os.path.expanduser("~"), ".local", "bin", "agent-capsule-mobile")
+        if not os.path.isfile(mbin):
+            mobile_running = False
+            mobile_lines = ["未找到 agent-capsule-mobile，请重新运行 install.py 安装。"]
+            return "手机远程服务脚本缺失"
+        try:
+            r = subprocess.run([mbin, action], capture_output=True, text=True, timeout=6)
+            out = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            mobile_lines = out if out else ["无输出"]
+            mobile_running = any("STATUS: running" in ln for ln in out)
+            if action == "rotate-token":
+                return "已轮换密钥，旧手机配对已失效"
+            if action == "start":
+                return "手机远程服务已启动" if r.returncode == 0 else "启动失败"
+            if action == "stop":
+                return "手机远程服务已停止"
+            return ""
+        except (OSError, subprocess.TimeoutExpired):
+            mobile_lines = ["手机远程服务命令超时"]
+            return "操作超时"
 
     def leave():
         r = tmux("list-clients", "-t", "=" + session, "-F", "#{client_tty}")
@@ -481,6 +507,25 @@ def main(scr):
         else:
             first = 1
 
+        if mobile_view:
+            put(first, 1, "手机远程控制 (Android PWA · 密钥配对)", attrs["title"])
+            my = first + 1
+            for ln in mobile_lines[: max(1, rows - my - 6)]:
+                color_attr = attrs["green"] if "STATUS: running" in ln else (attrs["gold"] if "STATUS: stopped" in ln else 0)
+                put(my, 1, "  " + ln, color_attr)
+                my += 1
+            if my + 2 < rows - 3:
+                put(my + 1, 1, "  Android 接入方式：", attrs["title"])
+                put(my + 2, 1, "  1. Wi-Fi 局域网: 右键 Windows 托盘开启「手机远程中继 (:8766)」", attrs["dim"])
+            if my + 3 < rows - 3:
+                put(my + 3, 1, "  2. USB 数据线: 运行 adb reverse tcp:8765 tcp:8765 后打开本机地址", attrs["dim"])
+            if rows >= 6:
+                put(rows - 3, 1, "─" * rule_w, attrs["dim"])
+            put(rows - 2, 1, message or "s 启动/停止 · r 轮换配对密钥 · Esc/q/m 返回首页", attrs["title"])
+            put(rows - 1, 1, "提示：手机浏览器打开配对链接后，可「添加到主屏幕」作为独立 App 使用", attrs["dim"])
+            scr.refresh()
+            return
+
         if picking_project:
             put(first, 1, "选择单项目隔离工作台 (独立沙箱目录 · 互不串写)", attrs["title"])
             list_first = first + 1
@@ -530,7 +575,7 @@ def main(scr):
             put(rows - 2, 1, command + " ▌", attrs["title"])
             put(rows - 1, 1, "Enter 确认  ·  Esc 取消", attrs["dim"])
         else:
-            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · Enter 进入 · p 切项目 · r 刷新 · n 新会话 · Ctrl+q 暂离", attrs["title"])
+            put(rows - 2, 1, message or "↑↓/j/k 选择 · 1-6 直达 · p 切项目 · m 手机远程 · r 刷新 · n 新会话 · Ctrl+q 暂离", attrs["title"])
             put(
                 rows - 1,
                 1,
@@ -575,6 +620,15 @@ def main(scr):
             elif isinstance(key, str) and key.isprintable() and len(command) < 40:
                 command += key
             continue
+        if mobile_view:
+            if key in ("\x1b", "\x03", "q", "Q", "m", "M"):
+                mobile_view = False
+                message = ""
+            elif key in ("s", "S"):
+                message = run_mobile_cmd("stop" if mobile_running else "start")
+            elif key in ("r", "R"):
+                message = run_mobile_cmd("rotate-token")
+            continue
         if picking_project:
             if key in ("\x1b", "\x03", "q", "Q", "p", "P"):
                 picking_project = False
@@ -612,6 +666,9 @@ def main(scr):
                         proj_idx = pk
                         break
                 picking_project = True
+        elif key in ("m", "M"):
+            message = run_mobile_cmd("status")
+            mobile_view = True
         elif key in ("r", "R"):
             wins_now = open_windows()
             last_stamp = state_stamp(led_d, stat_d)

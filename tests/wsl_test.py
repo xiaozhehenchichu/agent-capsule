@@ -29,6 +29,7 @@ def exercise(tmp: Path) -> None:
     tools = local / "bin"
     hub = tools / "agent-capsule"
     tok_bin = tools / "agent-capsule-tokens"
+    mob_bin = tools / "agent-capsule-mobile"
     home_py = local / "lib/agent-capsule/home.py"
     status_py = local / "lib/agent-capsule/status.py"
     bridge_py = local / "lib/agent-capsule/bridge.py"
@@ -80,6 +81,7 @@ def exercise(tmp: Path) -> None:
     for pyf in [
         ROOT / "install.py",
         ROOT / "files/bin/agent-capsule-tokens",
+        ROOT / "files/bin/agent-capsule-mobile",
         ROOT / "files/lib/agent-capsule/home.py",
         ROOT / "files/lib/agent-capsule/status.py",
         ROOT / "files/lib/agent-capsule/bridge.py",
@@ -331,9 +333,87 @@ finally:
     assert summ["totals"]["cache_hit_pct"] == 0.0, summ["totals"]
     print("PASS agent-capsule-tokens guards, units, telemetry, and bridge.py same:<tag> sync")
 
+    # 7b. agent-capsule-mobile HTTP PWA, auth, pairing, control, screen, traversal, rotation
+    import http.client
+    import socket as _sock
+    with _sock.socket() as _s:
+        _s.bind(("127.0.0.1", 0))
+        mport = _s.getsockname()[1]
+    mob_proc = subprocess.Popen(
+        ["/usr/bin/python3", "-S", str(mob_bin), "serve", "--host", "127.0.0.1", "--port", str(mport)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(40):
+            try:
+                with _sock.create_connection(("127.0.0.1", mport), timeout=0.15):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("mobile server failed to bind")
+
+        def req(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", mport, timeout=4)
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read().decode("utf-8", "replace")
+            res = (resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), data)
+            conn.close()
+            return res
+
+        code, hdrs, html = req("GET", "/")
+        assert code == 200 and "AgentCapsule" in html and "\u5df2\u56de\u590d" not in html and "\u672c\u8f6e\u56de\u590d\u7ed3\u675f" not in html
+        assert hdrs.get("x-frame-options") == "DENY" and hdrs.get("x-content-type-options") == "nosniff"
+        assert req("GET", "/manifest.webmanifest")[0] == 200
+        assert req("GET", "/icon.svg")[0] == 200
+        assert req("GET", "/api/state")[0] == 401
+        assert req("GET", "/api/screen?tool=AGY")[0] == 401
+        assert req("POST", "/api/control", {"cmd": "launch", "tool": "AGY"})[0] == 401
+
+        tok1 = (state / "mobile.key").read_text(encoding="utf-8").strip()
+        assert (state / "mobile.key").stat().st_mode & 0o777 == 0o600
+        pcode, phdrs, _ = req("GET", f"/pair?token={tok1}")
+        assert pcode == 302 and phdrs.get("location") == "/"
+        cookie_val = phdrs["set-cookie"].split(";", 1)[0]
+        assert "httponly" in phdrs["set-cookie"].lower() and "samesite=strict" in phdrs["set-cookie"].lower()
+        ch = {"Cookie": cookie_val}
+        sc, _, sbody = req("GET", "/api/state", headers=ch)
+        sobj = json.loads(sbody)
+        assert sc == 200 and sobj["ok"] and project.name in sobj["projects"] and sobj["tokens"]["ok"]
+        scc, _, scbody = req("GET", "/api/screen?tool=AGY", headers=ch)
+        assert scc == 200 and json.loads(scbody)["ok"]
+        # Reject path traversal and arbitrary commands
+        tc, _, tbody = req("POST", "/api/control", {"cmd": "switch_project", "project": "../etc"}, headers=ch)
+        assert tc == 200 and not json.loads(tbody)["ok"]
+        ac, _, abody = req("POST", "/api/control", {"cmd": "exec", "shell": "id"}, headers=ch)
+        assert ac == 200 and not json.loads(abody)["ok"]
+        # Reject invalid send action
+        assert req("POST", "/api/send", {"tool": "AGY", "action": "shell", "text": "id"}, headers=ch)[0] == 400
+        # Rotate token immediately invalidates old cookie!
+        run(mob_bin, "rotate-token")
+        assert req("GET", "/api/state", headers=ch)[0] == 401
+        tok2 = (state / "mobile.key").read_text(encoding="utf-8").strip()
+        assert tok2 != tok1
+        assert req("GET", "/api/state", headers={"Authorization": f"Bearer {tok2}"})[0] == 200
+        assert req("POST", "/api/logout")[0] == 200
+        print("PASS agent-capsule-mobile PWA, auth, cookie, security guards, and token rotation")
+    finally:
+        mob_proc.terminate()
+        try:
+            mob_proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            mob_proc.kill()
+        (state / "mobile.pid").unlink(missing_ok=True)
+
     # 8. Rollback cleanly removes installed scripts
     install("rollback")
-    for p in (hub, tok_bin, home_py, status_py, bridge_py):
+    for p in (hub, tok_bin, mob_bin, home_py, status_py, bridge_py):
         assert not p.exists(), p
     print("PASS rollback")
 

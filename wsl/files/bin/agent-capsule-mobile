@@ -1,0 +1,1369 @@
+#!/usr/bin/python3 -S
+"""
+AgentCapsule Mobile PWA remote control and monitoring server.
+
+Subcommands:
+  serve [--host 127.0.0.1] [--port 8765] [--lan] [--lan-port 8766]
+  start [--host 127.0.0.1] [--port 8765] [--lan] [--lan-port 8766]
+  stop
+  status
+  url
+  rotate-token
+
+Security:
+  - Binds to 127.0.0.1 by default (--lan opts into 0.0.0.0).
+  - 256-bit token stored 0600 in <state_dir>/mobile.key, hot-reloaded on change.
+  - Constant-time HMAC verification, signed HttpOnly SameSite=Strict cookie.
+  - Per-IP brute-force lockout (8 failed attempts / 60s -> HTTP 429).
+  - Strict allowlisted actions only; never accepts arbitrary shell commands.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+BRAND_TITLE = "AgentCapsule"
+SHORT_NAME = "AgentCapsule"
+ENV_STATE = "AGENT_CAPSULE_STATE_DIR"
+ENV_SOCKET = "AGENT_CAPSULE_SOCKET"
+DEFAULT_STATE_SUB = "agent-capsule"
+DEFAULT_SOCKET = "agent-capsule"
+DEFAULT_PORT = 8765
+DEFAULT_LAN_PORT = 8766
+SESSION_PREFIX = "AC-"
+COOKIE_NAME = "ac_mob_sess"
+MAX_BODY = 8192
+
+SOCK_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
+PANE_RE = re.compile(r"^%[0-9]+$")
+PROJ_RE = re.compile(r"^[^/\\\x00.][^/\\\x00]{0,120}$")
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ALLOWED_KEYS = {"Up", "Down", "Enter", "Escape"}
+
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILS: dict[str, list[float]] = {}
+_AUTH_BLOCKED: dict[str, float] = {}
+
+_KEY_LOCK = threading.Lock()
+_KEY_CACHE: dict[str, Any] = {"path": "", "mtime_ns": -1, "token": "", "secret": b""}
+
+_TOK_LOCK = threading.Lock()
+_TOK_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def home_dir() -> pathlib.Path:
+    return pathlib.Path.home()
+
+
+def state_dir() -> pathlib.Path:
+    override = os.environ.get(ENV_STATE, "").strip()
+    if override:
+        d = pathlib.Path(override)
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        d = (pathlib.Path(xdg) / DEFAULT_STATE_SUB) if xdg else (home_dir() / ".local" / "state" / DEFAULT_STATE_SUB)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def hub_socket() -> str:
+    raw = os.environ.get(ENV_SOCKET, DEFAULT_SOCKET).strip() or DEFAULT_SOCKET
+    return raw if SOCK_RE.fullmatch(raw) else DEFAULT_SOCKET
+
+
+def legacy_bin() -> str:
+    return str(home_dir() / ".local" / "bin" / "agent-capsule")
+
+
+def tokens_bin() -> str:
+    return str(home_dir() / ".local" / "bin" / "agent-capsule-tokens")
+
+
+def status_py() -> str:
+    return str(home_dir() / ".local" / "lib" / "agent-capsule" / "status.py")
+
+
+def work_root() -> pathlib.Path:
+    return (home_dir() / "work").resolve()
+
+
+def key_path() -> pathlib.Path:
+    return state_dir() / "mobile.key"
+
+
+def pid_path() -> pathlib.Path:
+    return state_dir() / "mobile.pid"
+
+
+def meta_path() -> pathlib.Path:
+    return state_dir() / "mobile.json"
+
+
+def _atomic_write_private(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def load_or_create_token() -> tuple[str, bytes]:
+    kp = key_path()
+    with _KEY_LOCK:
+        try:
+            st = kp.lstat()
+            if (
+                stat.S_ISREG(st.st_mode)
+                and _KEY_CACHE["path"] == str(kp)
+                and _KEY_CACHE["mtime_ns"] == st.st_mtime_ns
+                and _KEY_CACHE["token"]
+            ):
+                return _KEY_CACHE["token"], _KEY_CACHE["secret"]
+            if stat.S_ISREG(st.st_mode):
+                tok = kp.read_text(encoding="utf-8").strip()
+                if len(tok) >= 24:
+                    sec = hmac.new(tok.encode("utf-8"), b"cookie-v1", hashlib.sha256).digest()
+                    _KEY_CACHE.update(path=str(kp), mtime_ns=st.st_mtime_ns, token=tok, secret=sec)
+                    return tok, sec
+        except OSError:
+            pass
+        tok = secrets.token_urlsafe(32)
+        _atomic_write_private(kp, tok + "\n")
+        st2 = kp.lstat()
+        sec = hmac.new(tok.encode("utf-8"), b"cookie-v1", hashlib.sha256).digest()
+        _KEY_CACHE.update(path=str(kp), mtime_ns=st2.st_mtime_ns, token=tok, secret=sec)
+        return tok, sec
+
+
+def rotate_token() -> str:
+    tok = secrets.token_urlsafe(32)
+    kp = key_path()
+    _atomic_write_private(kp, tok + "\n")
+    with _KEY_LOCK:
+        try:
+            st = kp.lstat()
+            sec = hmac.new(tok.encode("utf-8"), b"cookie-v1", hashlib.sha256).digest()
+            _KEY_CACHE.update(path=str(kp), mtime_ns=st.st_mtime_ns, token=tok, secret=sec)
+        except OSError:
+            _KEY_CACHE.update(path="", mtime_ns=-1, token="", secret=b"")
+    return tok
+
+
+def make_cookie_value(secret: bytes) -> str:
+    exp = str(int(time.time()) + 30 * 86400)
+    sig = hmac.new(secret, f"v1.{exp}".encode("ascii"), hashlib.sha256).hexdigest()
+    return f"v1.{exp}.{sig}"
+
+
+def verify_cookie_value(val: str, secret: bytes) -> bool:
+    parts = val.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    exp_s, sig = parts[1], parts[2]
+    if not exp_s.isdigit():
+        return False
+    if int(exp_s) < int(time.time()):
+        return False
+    expected = hmac.new(secret, f"v1.{exp_s}".encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        until = _AUTH_BLOCKED.get(ip, 0.0)
+        if until > now:
+            return True
+        if until:
+            _AUTH_BLOCKED.pop(ip, None)
+        return False
+
+
+def _record_auth_fail(ip: str) -> None:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        arr = [t for t in _AUTH_FAILS.get(ip, []) if now - t < 60.0]
+        arr.append(now)
+        if len(arr) >= 8:
+            _AUTH_BLOCKED[ip] = now + 60.0
+            _AUTH_FAILS.pop(ip, None)
+        else:
+            _AUTH_FAILS[ip] = arr
+
+
+def _clear_auth_fail(ip: str) -> None:
+    with _AUTH_LOCK:
+        _AUTH_FAILS.pop(ip, None)
+        _AUTH_BLOCKED.pop(ip, None)
+
+
+def _sanitize_text(val: Any, limit: int = 80) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val or "")).strip()
+    return s[: limit - 1].rstrip() + "…" if len(s) > limit else s
+
+
+def fmt_cn_scale(val: Any) -> str:
+    try:
+        n = int(val or 0)
+    except (TypeError, ValueError):
+        return ""
+    if n < 10_000:
+        return ""
+    if n < 1_000_000:
+        s = f"{n / 10_000:.1f}万"
+        return (s[:-3] + "万") if s.endswith(".0万") else s
+    if n < 100_000_000:
+        return f"{n / 10_000:.0f}万"
+    if n < 1_000_000_000:
+        return f"{n / 100_000_000:.2f}亿 ({n / 1_000_000_000:.2f}B)"
+    return f"{n / 100_000_000:.1f}亿"
+
+
+def _load_agy_titles() -> dict[str, str]:
+    db = home_dir() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    try:
+        st = db.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or db.resolve() != db:
+            return {}
+    except OSError:
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.08)
+        conn.execute("pragma query_only=on")
+        conn.execute("pragma trusted_schema=off")
+
+        def auth(action: int, a: Any, b: Any, db_name: Any, trigger: Any) -> int:
+            if trigger is None and (
+                action == sqlite3.SQLITE_SELECT
+                or (
+                    action == sqlite3.SQLITE_READ
+                    and db_name == "main"
+                    and a == "conversation_summaries"
+                    and b in ("conversation_id", "title")
+                )
+            ):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(auth)
+        rows = conn.execute(
+            "SELECT conversation_id, title FROM main.conversation_summaries WHERE title != ''"
+        ).fetchall()
+        return {str(cid): _sanitize_text(title, 60) for cid, title in rows if cid and title}
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _tmux(*args: str, timeout: float = 1.5) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/usr/bin/tmux", "-L", hub_socket(), *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _find_panes() -> dict[str, str]:
+    try:
+        r = _tmux(
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_attached}|#{session_activity}|#{pane_id}|#{window_name}|#{pane_dead}|#{pane_current_command}",
+            timeout=1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if r.returncode != 0:
+        return {}
+    candidates: dict[str, list[tuple[int, int, str]]] = {}
+    for raw in r.stdout.splitlines():
+        parts = raw.split("|")
+        if len(parts) != 6:
+            continue
+        att_s, act_s, pane_id, win, dead, cmd = parts
+        if dead != "0" or not PANE_RE.fullmatch(pane_id):
+            continue
+        if (win, cmd) not in {("Codex", "codex"), ("AGY", "agy")}:
+            continue
+        try:
+            att = int(att_s)
+        except ValueError:
+            att = 0
+        try:
+            act = int(act_s)
+        except ValueError:
+            act = 0
+        candidates.setdefault(win, []).append((-att, -act, pane_id))
+    out: dict[str, str] = {}
+    for win, items in candidates.items():
+        items.sort()
+        out[win] = items[0][2]
+    return out
+
+
+def _active_session() -> tuple[str, str]:
+    try:
+        r = _tmux(
+            "list-sessions",
+            "-F",
+            "#{session_attached}|#{session_activity}|#{session_name}|#{session_path}",
+            timeout=1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", ""
+    if r.returncode != 0:
+        return "", ""
+    cands: list[tuple[int, int, str, str]] = []
+    for raw in r.stdout.splitlines():
+        parts = raw.split("|", 3)
+        if len(parts) != 4:
+            continue
+        att_s, act_s, sname, spath = parts
+        if not sname.startswith(SESSION_PREFIX):
+            continue
+        try:
+            att = int(att_s)
+        except ValueError:
+            att = 0
+        try:
+            act = int(act_s)
+        except ValueError:
+            act = 0
+        cands.append((-att, -act, sname, spath))
+    if not cands:
+        return "", ""
+    cands.sort()
+    return cands[0][2], cands[0][3]
+
+
+def _list_projects() -> list[str]:
+    wr = work_root()
+    try:
+        if not wr.is_dir():
+            return []
+        return [
+            p.name
+            for p in sorted(wr.iterdir(), key=lambda x: x.name)
+            if p.is_dir() and not p.name.startswith(".")
+        ]
+    except OSError:
+        return []
+
+
+def _parse_snapshot() -> dict[str, Any]:
+    sp = status_py()
+    env = dict(os.environ)
+    env[ENV_SOCKET] = hub_socket()
+    res: dict[str, Any] = {
+        "panels": {"AGY": False, "Codex": False},
+        "events": [],
+        "ready": {},
+        "prompts": {},
+        "active_count": {"AGY": 0, "Codex": 0},
+    }
+    try:
+        r = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", sp, "snapshot"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=3.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return res
+    if r.returncode != 0:
+        return res
+    active_ids: dict[str, set[str]] = {"AGY": set(), "Codex": set()}
+    for line in r.stdout.splitlines():
+        if line.startswith("panel\t"):
+            p = line.split("\t")
+            if len(p) == 3 and p[1] in ("AGY", "Codex"):
+                res["panels"][p[1]] = (p[2] == "1")
+        elif line.startswith("event\t"):
+            p = line.split("\t")
+            if len(p) == 5 and p[1] in ("AGY", "Codex"):
+                try:
+                    ep = int(p[4])
+                except ValueError:
+                    continue
+                res["events"].append({"tool": p[1], "id": p[2], "state": p[3], "epoch": ep})
+                if p[3] in ("working", "pending"):
+                    active_ids[p[1]].add(p[2])
+        elif line.startswith("ready\t"):
+            p = line.split("\t")
+            if len(p) == 4 and p[1] in ("AGY", "Codex"):
+                res["ready"][p[1]] = {"ok": p[2] == "1", "reason": p[3]}
+        elif line.startswith("prompt\t"):
+            p = line.split("\t", 6)
+            if len(p) == 7 and p[1] in ("AGY", "Codex"):
+                try:
+                    cur = int(p[5])
+                except ValueError:
+                    cur = 0
+                res["prompts"][p[1]] = {
+                    "tool": p[1],
+                    "hash": p[2],
+                    "mode": p[3],
+                    "risky": p[4] == "1",
+                    "cur": cur,
+                    "title": p[6],
+                    "options": [],
+                }
+        elif line.startswith("opt\t"):
+            p = line.split("\t", 5)
+            if len(p) == 6 and p[1] in res["prompts"]:
+                pr = res["prompts"][p[1]]
+                if pr["hash"] == p[2] and len(pr["options"]) < 6:
+                    try:
+                        idx = int(p[3])
+                    except ValueError:
+                        continue
+                    pr["options"].append({"index": idx, "key": p[4], "label": p[5]})
+    for tool in list(res["prompts"].keys()):
+        if not res["prompts"][tool]["options"]:
+            del res["prompts"][tool]
+    res["active_count"]["AGY"] = len(active_ids["AGY"])
+    res["active_count"]["Codex"] = len(active_ids["Codex"])
+    return res
+
+
+def _get_tokens_summary() -> dict[str, Any]:
+    now = time.monotonic()
+    with _TOK_LOCK:
+        if _TOK_CACHE["data"] is not None and (now - _TOK_CACHE["ts"]) < 2.0:
+            return _TOK_CACHE["data"]
+    tb = tokens_bin()
+    out: dict[str, Any] = {"ok": False}
+    if os.path.isfile(tb) and os.access(tb, os.X_OK):
+        try:
+            r = subprocess.run(
+                [tb, "--summary", "--json", "--no-sync"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                env=dict(os.environ),
+                timeout=3.0,
+            )
+            if r.returncode == 0:
+                obj = json.loads(r.stdout)
+                titles = _load_agy_titles()
+                cum = obj.get("cumulative") or {}
+                for bk in ("today", "days_7", "all_time"):
+                    b = cum.get(bk) or {}
+                    b["cn_scale"] = fmt_cn_scale(b.get("total_tokens", 0))
+                sess_list = []
+                for s in (obj.get("sessions") or [])[:15]:
+                    sid = str(s.get("session_id") or "")
+                    in_t = int(s.get("input_tokens") or 0)
+                    out_t = int(s.get("output_tokens") or 0)
+                    cr_t = int(s.get("cache_read_tokens") or 0)
+                    cw_t = int(s.get("cache_write_tokens") or 0)
+                    sess_list.append({
+                        "tool": str(s.get("tool") or ""),
+                        "id": sid[:8],
+                        "title": _sanitize_text(s.get("title") or titles.get(sid) or sid[:8], 48),
+                        "project": _sanitize_text(s.get("project") or "-", 20),
+                        "model": _sanitize_text(s.get("model") or "-", 24),
+                        "total": in_t + out_t + cr_t + cw_t,
+                        "net": in_t + out_t,
+                        "ctx_pct": round(float(s.get("context_used_pct") or 0.0), 1),
+                        "last_seen": str(s.get("last_seen") or "")[:16].replace("T", " "),
+                    })
+                out = {
+                    "ok": True,
+                    "totals": obj.get("totals") or {},
+                    "cumulative": cum,
+                    "daily": obj.get("daily") or [],
+                    "sessions": sess_list,
+                }
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+            out = {"ok": False}
+    with _TOK_LOCK:
+        _TOK_CACHE["ts"] = now
+        _TOK_CACHE["data"] = out
+    return out
+
+
+def _call_status_send(payload: dict[str, Any]) -> dict[str, Any]:
+    sp = status_py()
+    env = dict(os.environ)
+    env[ENV_SOCKET] = hub_socket()
+    try:
+        r = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", sp, "send"],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=4.0,
+        )
+        obj = json.loads(r.stdout.strip()) if r.stdout.strip() else {}
+        if isinstance(obj, dict) and "ok" in obj:
+            return obj
+        return {"ok": False, "error": "send_failed", "message": "发送失败"}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {"ok": False, "error": "send_timeout", "message": "WSL 通信超时"}
+
+
+def _exec_control(body: dict[str, Any]) -> dict[str, Any]:
+    cmd = str(body.get("cmd") or "")
+    sock = hub_socket()
+    lb = legacy_bin()
+    if cmd == "launch":
+        tool = str(body.get("tool") or "")
+        if tool not in ("AGY", "Codex"):
+            return {"ok": False, "message": "无效目标"}
+        sess, spath = _active_session()
+        if not sess:
+            proj = str(work_root())
+            try:
+                rd = subprocess.run(
+                    [lb, "--detached", proj],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, **{ENV_SOCKET: sock}),
+                    timeout=8.0,
+                )
+                for ln in rd.stdout.splitlines():
+                    if ln.startswith("session="):
+                        sess = ln.split("=", 1)[1].strip()
+                        spath = proj
+                        break
+            except (OSError, subprocess.TimeoutExpired):
+                return {"ok": False, "message": "工作台启动失败"}
+        if not sess:
+            return {"ok": False, "message": "未找到工作台会话"}
+        target_path = spath if spath and os.path.isdir(spath) else str(work_root())
+        try:
+            r = subprocess.run(
+                [lb, "--ensure-window", sock, sess, tool, target_path],
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+            )
+            if r.returncode != 0:
+                return {"ok": False, "message": f"{tool} 启动失败"}
+            _tmux("select-window", "-t", f"={sess}:{tool}")
+            return {"ok": True, "message": f"已启动 {tool}"}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "message": f"{tool} 启动超时"}
+
+    if cmd in ("ctrl_q", "ctrl_n"):
+        tool = str(body.get("tool") or "")
+        if tool not in ("AGY", "Codex"):
+            return {"ok": False, "message": "无效目标"}
+        panes = _find_panes()
+        pane_id = panes.get(tool)
+        if not pane_id:
+            return {"ok": False, "message": f"{tool} 未运行"}
+        sess, _ = _active_session()
+        if not sess:
+            return {"ok": False, "message": "未找到工作台"}
+        info = _tmux("display-message", "-p", "-t", pane_id, "#{session_name}|#{pane_in_mode}").stdout.strip()
+        p_sess, in_mode = (info.split("|", 1) if "|" in info else (sess, "0"))
+        flag = "--ctrl-q" if cmd == "ctrl_q" else "--ctrl-n"
+        try:
+            subprocess.run([lb, flag, sock, p_sess, tool, pane_id, in_mode], capture_output=True, timeout=4.0)
+            return {"ok": True, "message": "已执行返回" if cmd == "ctrl_q" else "已请求新会话"}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "message": "控制指令超时"}
+
+    if cmd == "key":
+        tool = str(body.get("tool") or "")
+        key = str(body.get("key") or "")
+        if tool not in ("AGY", "Codex") or key not in ALLOWED_KEYS:
+            return {"ok": False, "message": "非法按键"}
+        panes = _find_panes()
+        pane_id = panes.get(tool)
+        if not pane_id:
+            return {"ok": False, "message": f"{tool} 未运行"}
+        try:
+            _tmux("send-keys", "-t", pane_id, key)
+            if key in ("Up", "Down"):
+                info = _tmux("display-message", "-p", "-t", pane_id, "#{session_name}|#{pane_width}").stdout.strip()
+                if "|" in info:
+                    p_sess, pw = info.split("|", 1)
+                    subprocess.Popen(
+                        [lb, "--preview-sync", sock, p_sess, tool, pane_id, pw],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            return {"ok": True, "message": f"已发送 {key}"}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "message": "按键发送失败"}
+
+    if cmd == "switch_project":
+        proj = str(body.get("project") or "")
+        wr = work_root()
+        if proj == ".":
+            target = wr
+        else:
+            if not PROJ_RE.fullmatch(proj):
+                return {"ok": False, "message": "非法项目名"}
+            target = (wr / proj).resolve()
+            if target.parent != wr or not target.is_dir():
+                return {"ok": False, "message": "项目不存在"}
+        try:
+            rd = subprocess.run(
+                [lb, "--detached", str(target)],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, **{ENV_SOCKET: sock}),
+                timeout=8.0,
+            )
+            if rd.returncode != 0:
+                return {"ok": False, "message": "切换失败"}
+            t_sess = ""
+            for ln in rd.stdout.splitlines():
+                if ln.startswith("session="):
+                    t_sess = ln.split("=", 1)[1].strip()
+                    break
+            if not t_sess:
+                return {"ok": False, "message": "未获取到目标工作台"}
+            cur_sess, _ = _active_session()
+            if cur_sess and cur_sess != t_sess:
+                rc = _tmux("list-clients", "-t", f"={cur_sess}", "-F", "#{client_tty}")
+                clients = [c for c in rc.stdout.splitlines() if c.startswith("/dev/") and "\t" not in c]
+                if rc.returncode == 0 and len(clients) == 1:
+                    _tmux("switch-client", "-c", clients[0], "-t", f"={t_sess}")
+                else:
+                    _tmux("switch-client", "-t", f"={t_sess}")
+            return {"ok": True, "session": t_sess, "message": f"已切换至 {target.name}"}
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "message": "切换项目超时"}
+
+    return {"ok": False, "message": "未知指令"}
+
+
+def _capture_screen(tool: str) -> dict[str, Any]:
+    if tool not in ("AGY", "Codex"):
+        return {"ok": False, "open": False, "text": ""}
+    panes = _find_panes()
+    pane_id = panes.get(tool)
+    if not pane_id:
+        return {"ok": True, "tool": tool, "open": False, "text": f"{tool} 当前未运行（按需启动）。"}
+    try:
+        r = _tmux("capture-pane", "-p", "-t", pane_id, timeout=1.0)
+        if r.returncode != 0:
+            return {"ok": True, "tool": tool, "open": False, "text": "无法读取终端画面。"}
+        clean = ANSI_RE.sub("", r.stdout)
+        lines = clean.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        text = "\n".join(lines[-80:])
+        if len(text) > 16384:
+            text = text[-16384:]
+        return {"ok": True, "tool": tool, "open": True, "text": text}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "tool": tool, "open": True, "text": "读取超时。"}
+
+
+ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#13161e" stroke="#6c7690" stroke-width="4"/>
+  <rect x="18" y="34" width="92" height="60" rx="30" fill="#0d0f16" stroke="#7682a0" stroke-width="3"/>
+  <path d="M44 46 L49 59 L62 64 L49 69 L44 82 L39 69 L26 64 L39 59 Z" fill="#c4a8ff"/>
+  <path d="M72 52 L84 63 L72 74 M82 77 L96 77" fill="none" stroke="#7cdaff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="100" cy="100" r="14" fill="#0b0d12"/>
+  <circle cx="100" cy="100" r="9.5" fill="#3ee0a2"/>
+</svg>
+"""
+
+MANIFEST_OBJ = {
+    "name": f"{BRAND_TITLE} 手机远程控制台",
+    "short_name": SHORT_NAME,
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0b0d12",
+    "theme_color": "#0b0d12",
+    "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}],
+}
+
+INDEX_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<title>__BRAND__ Remote</title>
+<style>
+:root{
+  --bg:#0b0d12;--surf:#12151e;--card:#181c28;--well:#0e1118;--bd:#283044;
+  --ink:#eef2fb;--sec:#9aa6be;--sub:#68748e;
+  --agy:#c0a2ff;--agy-d:#7c5cfc;--cdx:#64ccff;--cdx-d:#0ea5e9;
+  --ok:#3ee0a2;--warn:#f7bd56;--err:#ff6e82;
+}
+body.light{
+  --bg:#f2f5fb;--surf:#ffffff;--card:#ffffff;--well:#eef2f8;--bd:#d3dae8;
+  --ink:#161b28;--sec:#4d5a72;--sub:#7886a0;
+  --agy:#7c3aed;--agy-d:#6d28d9;--cdx:#0284c7;--cdx-d:#0369a1;
+  --ok:#059669;--warn:#c27803;--err:#dc2626;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;height:100%}
+.app{max-width:560px;margin:0 auto;padding:12px 12px calc(132px + env(safe-area-inset-bottom));min-height:100vh}
+.hdr{display:flex;align-items:center;gap:8px;padding:6px 4px 12px}
+.hdr img{width:28px;height:28px;border-radius:7px}
+.brand{font-weight:700;font-size:16px;letter-spacing:.2px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);margin-left:2px}
+.dot.off{background:var(--warn)}
+.conn{font-size:12px;color:var(--sec)}
+.hbtn{margin-left:auto;background:var(--card);border:1px solid var(--bd);color:var(--ink);border-radius:8px;padding:6px 10px;font-size:12px}
+.hbtn2{background:var(--card);border:1px solid var(--bd);color:var(--ink);border-radius:8px;padding:6px 10px;font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px}
+.tile.sel{border-color:var(--agy);box-shadow:0 0 0 1px rgba(192,162,255,.35) inset}
+.tile.sel.cdx{border-color:var(--cdx);box-shadow:0 0 0 1px rgba(100,204,255,.35) inset}
+.trow{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.tname{font-weight:700;font-size:14px}
+.pill{font-size:11px;padding:2px 8px;border-radius:99px;font-weight:600;border:1px solid transparent}
+.pill.ok{color:var(--ok);background:rgba(62,224,162,.12);border-color:rgba(62,224,162,.35)}
+.pill.work{color:var(--cdx);background:rgba(100,204,255,.12);border-color:rgba(100,204,255,.35)}
+.pill.warn{color:var(--warn);background:rgba(247,189,86,.14);border-color:rgba(247,189,86,.4)}
+.pill.err{color:var(--err);background:rgba(255,110,130,.12);border-color:rgba(255,110,130,.35)}
+.pill.idle{color:var(--sub);background:var(--well);border-color:var(--bd)}
+.tmeta{font-size:12px;color:var(--sec);margin-top:8px;display:flex;align-items:center;justify-content:space-between}
+.mini-btn{background:var(--well);border:1px solid var(--bd);color:var(--ink);border-radius:7px;padding:3px 9px;font-size:11px}
+.prompt{border-color:var(--warn);margin-bottom:10px}
+.prompt.risky{border-color:var(--err)}
+.opt{width:100%;text-align:left;background:var(--well);border:1px solid var(--bd);color:var(--ink);border-radius:9px;padding:10px 12px;margin-top:7px;font-size:13px;display:flex;gap:10px;align-items:center}
+.opt.armed{border-color:var(--err);background:rgba(255,110,130,.16)}
+.okey{display:inline-flex;width:22px;height:22px;border-radius:6px;background:var(--card);border:1px solid var(--bd);align-items:center;justify-content:center;font-family:monospace;font-size:12px;flex:0 0 22px}
+.sec-h{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--sec);font-weight:600;margin:10px 2px 6px}
+.ev{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid rgba(120,134,160,.14);font-size:12px}
+.ev:last-child{border-bottom:none}
+.eid{font-family:monospace;background:var(--well);border:1px solid var(--bd);padding:1px 6px;border-radius:5px;color:var(--sec);font-size:11px}
+.term{background:#090b10;color:#dce4f4;border:1px solid var(--bd);border-radius:10px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.35;white-space:pre;overflow-x:auto;max-height:260px;overflow-y:auto}
+.dpad{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-top:8px}
+.dpad button{background:var(--well);border:1px solid var(--bd);color:var(--ink);border-radius:8px;padding:9px 2px;font-size:12px;font-weight:600}
+.dock{position:fixed;left:0;right:0;bottom:calc(58px + env(safe-area-inset-bottom));background:var(--surf);border-top:1px solid var(--bd);padding:8px 12px}
+.dock-in{max-width:560px;margin:0 auto;display:flex;gap:6px;align-items:center}
+.tgt{background:rgba(192,162,255,.16);border:1px solid rgba(192,162,255,.45);color:var(--agy);font-weight:700;border-radius:8px;padding:9px 10px;font-size:12px;white-space:nowrap}
+.tgt.cdx{background:rgba(100,204,255,.16);border-color:rgba(100,204,255,.45);color:var(--cdx)}
+.inp{flex:1;min-width:0;background:var(--well);border:1px solid var(--bd);color:var(--ink);border-radius:8px;padding:10px;font-size:14px}
+.send{background:linear-gradient(135deg,var(--agy),var(--agy-d));border:none;color:#0b0d12;font-weight:700;border-radius:8px;padding:10px 14px;font-size:13px;white-space:nowrap}
+.send.cdx{background:linear-gradient(135deg,var(--cdx),var(--cdx-d))}
+.nav{position:fixed;left:0;right:0;bottom:0;background:var(--surf);border-top:1px solid var(--bd);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
+.nav-in{display:grid;grid-template-columns:repeat(3,1fr);width:100%;max-width:560px}
+.nav button{background:none;border:none;color:var(--sec);padding:12px 4px;font-size:13px;font-weight:600}
+.nav button.on{color:var(--cdx);box-shadow:0 2px 0 var(--cdx) inset}
+.toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--bd);color:var(--ink);padding:8px 14px;border-radius:99px;font-size:12px;z-index:99;box-shadow:0 6px 24px rgba(0,0,0,.35);display:none}
+.segs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px}
+.segs button{background:var(--well);border:1px solid var(--bd);color:var(--sec);border-radius:8px;padding:8px;font-size:12px;font-weight:600}
+.segs button.on{background:var(--card);color:var(--ink);border-color:var(--cdx)}
+.big{font-size:28px;font-weight:700;letter-spacing:-.5px}
+.bar{height:8px;border-radius:99px;background:var(--well);overflow:hidden;display:flex;margin:10px 0 6px}
+.bar-a{background:linear-gradient(90deg,var(--agy),var(--agy-d))}
+.bar-c{background:linear-gradient(90deg,var(--cdx),var(--cdx-d))}
+.chart{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;align-items:end;height:110px;padding-top:12px}
+.col{display:flex;flex-direction:column;align-items:center;height:100%;justify-content:flex-end;gap:4px}
+.stk{width:100%;max-width:28px;border-radius:4px;overflow:hidden;display:flex;flex-direction:column-reverse}
+.clbl{font-size:10px;color:var(--sub)}
+.srow{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid rgba(120,134,160,.14);font-size:12px}
+.srow:last-child{border-bottom:none}
+.proj{width:100%;text-align:left;background:var(--well);border:1px solid var(--bd);color:var(--ink);border-radius:10px;padding:12px;margin-top:8px;font-size:13px;display:flex;justify-content:space-between;align-items:center}
+.hide{display:none!important}
+.login{max-width:380px;margin:14vh auto;padding:20px}
+</style>
+</head>
+<body>
+<div id="toast" class="toast"></div>
+<div id="loginView" class="card login hide">
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">
+    <img src="/icon.svg" style="width:34px;height:34px;border-radius:9px" alt="">
+    <div><div class="brand">__BRAND__ 手机远程</div><div class="conn">请输入配对密钥登录</div></div>
+  </div>
+  <input id="loginTok" class="inp" style="width:100%" type="password" placeholder="粘贴 mobile.key 令牌" autocomplete="off">
+  <button id="loginBtn" class="send" style="width:100%;margin-top:12px">配对登录</button>
+</div>
+<div id="mainView" class="app hide">
+  <div class="hdr">
+    <img src="/icon.svg" alt="">
+    <span class="brand">__BRAND__</span>
+    <span id="connDot" class="dot"></span>
+    <span id="connTxt" class="conn">连接中</span>
+    <button id="themeBtn" class="hbtn">主题</button>
+    <button id="refBtn" class="hbtn2">刷新</button>
+  </div>
+  <div id="tabCtrl">
+    <div id="tiles" class="grid2"></div>
+    <div id="prompts"></div>
+    <div class="card" style="margin-bottom:10px">
+      <div class="trow">
+        <span style="font-size:12px;font-weight:700;color:var(--sec)">实时屏幕 · <span id="scrTool">AGY</span></span>
+        <button id="scrToggle" class="mini-btn">展开画面</button>
+      </div>
+      <div id="scrWrap" class="hide" style="margin-top:8px">
+        <div id="scrText" class="term">加载中…</div>
+        <div class="dpad">
+          <button data-key="Up">↑</button>
+          <button data-key="Down">↓</button>
+          <button data-key="Enter">Enter</button>
+          <button data-key="Escape">Esc</button>
+          <button data-ctrl="ctrl_q">返回</button>
+          <button data-ctrl="ctrl_n">新会话</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="sec-h" style="margin-top:0"><span id="evHdr">最近独立会话</span><span id="projTag"></span></div>
+      <div id="evList"></div>
+    </div>
+  </div>
+  <div id="tabTok" class="hide">
+    <div class="segs">
+      <button data-per="today">今日</button>
+      <button data-per="days_7">近7天</button>
+      <button data-per="all_time" class="on">累计</button>
+    </div>
+    <div id="tokHero" class="card" style="margin-bottom:10px"></div>
+    <div class="card" style="margin-bottom:10px">
+      <div class="trow"><span style="font-size:12px;font-weight:700;color:var(--sec)">近 7 日趋势</span><span id="peakLbl" style="font-size:11px;color:var(--sub)"></span></div>
+      <div id="tokChart" class="chart"></div>
+    </div>
+    <div class="card">
+      <div class="sec-h" style="margin-top:0"><span>主要会话（按消耗/最近）</span></div>
+      <div id="tokSess"></div>
+    </div>
+  </div>
+  <div id="tabProj" class="hide">
+    <div class="card" style="margin-bottom:10px">
+      <div class="sec-h" style="margin-top:0"><span>切换单项目隔离工作台</span></div>
+      <div id="projList"></div>
+    </div>
+    <div class="card">
+      <div class="trow"><span style="font-size:13px;font-weight:600">断开当前手机配对</span><button id="logoutBtn" class="mini-btn">退出登录</button></div>
+    </div>
+  </div>
+</div>
+<div id="dockBar" class="dock hide">
+  <div class="dock-in">
+    <button id="tgtBtn" class="tgt">AGY</button>
+    <input id="msgInp" class="inp" type="text" maxlength="500" placeholder="发给 AGY 的简短指令…">
+    <button id="sendBtn" class="send">发送</button>
+  </div>
+</div>
+<div id="navBar" class="nav hide">
+  <div class="nav-in">
+    <button data-tab="ctrl" class="on">控制</button>
+    <button data-tab="tok">Token</button>
+    <button data-tab="proj">项目</button>
+  </div>
+</div>
+<script>
+const ST={working:["执行中","work"],pending:["待处理","warn"],reply:["已完成","ok"],interrupted:["已中断","err"],error:["异常","err"],ended:["已结束","idle"]};
+let curTab="ctrl",curTool="AGY",curPer="all_time",showScr=false,lastState=null,armed={key:"",until:0},toastT=0;
+if(localStorage.getItem("theme")==="light")document.body.classList.add("light");
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fnum(n){n=Math.max(0,Number(n||0));if(n>=1e12)return(n/1e12).toFixed(2)+"T";if(n>=1e9)return(n/1e9).toFixed(2)+"B";if(n>=1e6)return(n/1e6).toFixed(2)+"M";if(n>=1e3)return(n/1e3).toFixed(1).replace(/\.0$/,"")+"k";return String(n)}
+function ftime(ep){const d=new Date(ep*1000);return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")}
+function toast(m){const el=document.getElementById("toast");el.textContent=m;el.style.display="block";clearTimeout(toastT);toastT=setTimeout(()=>el.style.display="none",2400)}
+function showLogin(){document.getElementById("loginView").classList.remove("hide");["mainView","dockBar","navBar"].forEach(i=>document.getElementById(i).classList.add("hide"))}
+function showMain(){document.getElementById("loginView").classList.add("hide");["mainView","dockBar","navBar"].forEach(i=>document.getElementById(i).classList.remove("hide"));syncDock()}
+function syncDock(){document.getElementById("dockBar").classList.toggle("hide",curTab!=="ctrl");const t=document.getElementById("tgtBtn"),s=document.getElementById("sendBtn"),i=document.getElementById("msgInp");t.textContent=curTool;t.classList.toggle("cdx",curTool==="Codex");s.classList.toggle("cdx",curTool==="Codex");i.placeholder="发给 "+curTool+" 的简短指令…";document.getElementById("scrTool").textContent=curTool}
+async function api(path,opt){const r=await fetch(path,Object.assign({headers:{"Content-Type":"application/json"}},opt||{}));if(r.status===401){showLogin();throw new Error("auth")}return r.json()}
+async function doLogin(){const tok=document.getElementById("loginTok").value.trim();if(!tok)return;const r=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:tok})});if(r.ok){document.getElementById("loginTok").value="";showMain();poll();toast("配对成功")}else toast(r.status===429?"尝试过多，请稍后再试":"密钥无效")}
+async function poll(){try{const s=await api("/api/state");lastState=s;showMain();render(s);if(showScr&&curTab==="ctrl")pollScr()}catch(e){if(e.message!=="auth"){document.getElementById("connDot").classList.add("off");document.getElementById("connTxt").textContent="重连中"}}}
+async function pollScr(){try{const r=await api("/api/screen?tool="+encodeURIComponent(curTool));document.getElementById("scrText").textContent=r.text||"暂无画面"}catch(e){}}
+function latestEv(evs,tool){let b=null;for(const e of evs){if(e.tool===tool&&(!b||e.epoch>b.epoch))b=e}return b}
+function render(s){
+  document.getElementById("connDot").classList.remove("off");
+  document.getElementById("connTxt").textContent="已连接";
+  const snap=s.snapshot||{panels:{},events:[],prompts:{},active_count:{}};
+  const tiles=["AGY","Codex"].map(t=>{
+    const open=!!snap.panels[t],ac=snap.active_count[t]||0,pr=snap.prompts[t],ev=latestEv(snap.events,t);
+    let label=open?"空闲":"按需",cls="idle",sub=open?"运行中":"点击启动";
+    if(pr){label="待选择";cls="warn";sub=pr.options.length+" 个待选项"}
+    else if(ac>=2&&ev&&(ev.state==="working"||ev.state==="pending")){label=ac+" 并发";cls=ev.state==="pending"?"warn":"work";sub=ac+" 个独立会话并行"}
+    else if(ev&&ST[ev.state]){label=ST[ev.state][0];cls=ST[ev.state][1];sub="#"+ev.id+" · "+ftime(ev.epoch)}
+    const sel=curTool===t?(" sel"+(t==="Codex"?" cdx":"")):"";
+    const actBtn=open?`<span class="conn">运行中</span>`:`<button class="mini-btn" data-launch="${t}">启动</button>`;
+    return `<div class="card tile${sel}" data-pick="${t}"><div class="trow"><span class="tname" style="color:var(${t==="AGY"?"--agy":"--cdx"})">${t}</span><span class="pill ${cls}">${esc(label)}</span></div><div class="tmeta"><span>${esc(sub)}</span>${actBtn}</div></div>`;
+  }).join("");
+  document.getElementById("tiles").innerHTML=tiles;
+  const pHtml=Object.values(snap.prompts||{}).map(pr=>{
+    const opts=pr.options.map(o=>{
+      const k=pr.tool+":"+pr.hash+":"+o.index;
+      const isArm=pr.risky&&armed.key===k&&Date.now()<armed.until;
+      const txt=isArm?("再次点击确认："+o.label):o.label;
+      return `<button class="opt${isArm?" armed":""}" data-tool="${esc(pr.tool)}" data-hash="${esc(pr.hash)}" data-idx="${o.index}" data-risky="${pr.risky?1:0}"><span class="okey">${esc(o.key)}</span><span>${esc(txt)}</span></button>`;
+    }).join("");
+    return `<div class="card prompt${pr.risky?" risky":""}"><div class="trow"><span style="font-weight:700;font-size:13px">${pr.risky?"[二次确认] ":""}${esc(pr.title)}</span><button class="mini-btn" data-cancel="${esc(pr.tool)}" data-hash="${esc(pr.hash)}">Esc</button></div>${opts}</div>`;
+  }).join("");
+  document.getElementById("prompts").innerHTML=pHtml;
+  const totA=(snap.active_count.AGY||0)+(snap.active_count.Codex||0);
+  document.getElementById("evHdr").textContent=totA>=2?("最近独立会话 · "+totA+" 并发"):"最近独立会话";
+  document.getElementById("projTag").textContent=s.active_project||"";
+  const evs=(snap.events||[]).slice().sort((a,b)=>b.epoch-a.epoch).slice(0,8);
+  document.getElementById("evList").innerHTML=evs.length?evs.map(e=>{
+    const st=ST[e.state]||[e.state,"idle"];
+    return `<div class="ev"><span style="font-weight:700;width:44px;color:var(${e.tool==="AGY"?"--agy":"--cdx"})">${esc(e.tool)}</span><span class="eid">${esc(e.id)}</span><span class="pill ${st[1]}">${esc(st[0])}</span><span style="margin-left:auto;color:var(--sec);font-family:monospace">${ftime(e.epoch)}</span></div>`;
+  }).join(""):`<div class="conn">暂无会话状态记录</div>`;
+  renderTokens(s.tokens||{});
+  renderProjects(s.projects||[],s.active_project||"");
+}
+function renderTokens(tok){
+  if(!tok.ok){document.getElementById("tokHero").innerHTML=`<div class="conn">Token 账本暂不可读</div>`;return}
+  const cum=tok.cumulative||{},b=cum[curPer]||{},tot=Number(b.total_tokens||0);
+  const net=Number(b.input_tokens||0)+Number(b.output_tokens||0);
+  const cache=Number(b.cache_read_tokens||0)+Number(b.cache_write_tokens||0);
+  const hit=tot>0?Math.round(cache*100/tot):0;
+  const a=Number((b.by_tool||{}).agy||0),c=Number((b.by_tool||{}).codex||0);
+  const ap=tot>0?Math.round(a*100/tot):0,cp=tot>0?(100-ap):0;
+  const cn=b.cn_scale?("≈ "+b.cn_scale):"";
+  document.getElementById("tokHero").innerHTML=`
+    <div class="trow"><span class="conn">账本合计</span><span class="pill work">净耗 ${fnum(net)} · 缓命 ${hit}%</span></div>
+    <div class="trow" style="margin-top:6px"><span class="big">${fnum(tot)}</span><span style="text-align:right;font-size:12px;color:var(--sec)">${tot.toLocaleString()}<br>${esc(cn)}</span></div>
+    <div class="bar"><div class="bar-a" style="width:${ap}%"></div><div class="bar-c" style="width:${cp}%"></div></div>
+    <div class="trow" style="font-size:12px"><span style="color:var(--agy);font-weight:700">AGY ${fnum(a)} (${ap}%)</span><span style="color:var(--cdx);font-weight:700">Codex ${fnum(c)} (${cp}%)</span></div>`;
+  const daily=tok.daily||[],peak=Math.max(1,...daily.map(d=>Number(d.total||0)));
+  document.getElementById("peakLbl").textContent="峰值 "+fnum(peak);
+  document.getElementById("tokChart").innerHTML=daily.map(d=>{
+    const av=Number(d.agy||0),cv=Number(d.codex||0),tv=av+cv,h=Math.max(4,Math.round(78*tv/peak));
+    const ah=tv>0?Math.round(h*av/tv):0,ch=h-ah;
+    return `<div class="col"><div class="stk" style="height:${h}px"><div style="height:${ch}px;background:var(--cdx)"></div><div style="height:${ah}px;background:var(--agy)"></div></div><span class="clbl">${esc(String(d.date||"").slice(5).replace("-","/"))}</span></div>`;
+  }).join("");
+  const sl=tok.sessions||[];
+  document.getElementById("tokSess").innerHTML=sl.length?sl.map(x=>`<div class="srow"><div style="min-width:0"><div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span style="color:var(${x.tool==="agy"?"--agy":"--cdx"})">${esc(x.tool.toUpperCase())}</span> · ${esc(x.title)}</div><div class="conn">${esc(x.project)} · ${esc(x.model)} · ctx ${x.ctx_pct}%</div></div><div style="text-align:right;font-family:monospace;white-space:nowrap"><div style="font-weight:700">${fnum(x.total)}</div><div class="conn">净 ${fnum(x.net)}</div></div></div>`).join(""):`<div class="conn">暂无记录</div>`;
+}
+function renderProjects(list,active){
+  const items=[".",...list];
+  document.getElementById("projList").innerHTML=items.map(p=>{
+    const label=p==="."?"~/work (根目录共享)":p;
+    const isCur=(p==="."&&active==="work")||p===active;
+    return `<button class="proj" data-proj="${esc(p)}"><span>${esc(label)}</span><span class="pill ${isCur?"ok":"idle"}">${isCur?"当前":"切换"}</span></button>`;
+  }).join("");
+}
+document.addEventListener("click",async e=>{
+  const launch=e.target.closest("[data-launch]");
+  if(launch){e.stopPropagation();const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:"launch",tool:launch.dataset.launch})});toast(r.message||"完成");setTimeout(poll,400);return}
+  const pick=e.target.closest("[data-pick]");
+  if(pick){curTool=pick.dataset.pick;syncDock();if(lastState)render(lastState);if(showScr)pollScr();return}
+  const opt=e.target.closest(".opt");
+  if(opt){
+    const k=opt.dataset.tool+":"+opt.dataset.hash+":"+opt.dataset.idx;
+    if(opt.dataset.risky==="1"&&!(armed.key===k&&Date.now()<armed.until)){armed={key:k,until:Date.now()+5000};if(lastState)render(lastState);toast("再次点击确认选择");return}
+    armed={key:"",until:0};
+    const r=await api("/api/send",{method:"POST",body:JSON.stringify({tool:opt.dataset.tool,action:"choice",hash:opt.dataset.hash,index:Number(opt.dataset.idx)})});
+    toast(r.message||"已发送");setTimeout(poll,350);return;
+  }
+  const can=e.target.closest("[data-cancel]");
+  if(can){const r=await api("/api/send",{method:"POST",body:JSON.stringify({tool:can.dataset.cancel,action:"cancel",hash:can.dataset.hash})});toast(r.message||"已取消");setTimeout(poll,350);return}
+  const dk=e.target.closest("[data-key]");
+  if(dk){const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:"key",tool:curTool,key:dk.dataset.key})});if(!r.ok)toast(r.message);setTimeout(pollScr,350);return}
+  const dc=e.target.closest("[data-ctrl]");
+  if(dc){const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:dc.dataset.ctrl,tool:curTool})});toast(r.message||"已执行");setTimeout(pollScr,350);return}
+  const pr=e.target.closest("[data-proj]");
+  if(pr){const r=await api("/api/control",{method:"POST",body:JSON.stringify({cmd:"switch_project",project:pr.dataset.proj})});toast(r.message||"已切换");setTimeout(poll,500);return}
+  const tb=e.target.closest("[data-tab]");
+  if(tb){curTab=tb.dataset.tab;document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("on",b===tb));document.getElementById("tabCtrl").classList.toggle("hide",curTab!=="ctrl");document.getElementById("tabTok").classList.toggle("hide",curTab!=="tok");document.getElementById("tabProj").classList.toggle("hide",curTab!=="proj");syncDock();return}
+  const per=e.target.closest("[data-per]");
+  if(per){curPer=per.dataset.per;document.querySelectorAll("[data-per]").forEach(b=>b.classList.toggle("on",b===per));if(lastState)renderTokens(lastState.tokens||{});return}
+});
+document.getElementById("loginBtn").onclick=doLogin;
+document.getElementById("loginTok").onkeydown=e=>{if(e.key==="Enter")doLogin()};
+document.getElementById("tgtBtn").onclick=()=>{curTool=curTool==="AGY"?"Codex":"AGY";syncDock();if(lastState)render(lastState);if(showScr)pollScr()};
+document.getElementById("sendBtn").onclick=async()=>{const inp=document.getElementById("msgInp"),txt=inp.value.trim();if(!txt)return;const r=await api("/api/send",{method:"POST",body:JSON.stringify({tool:curTool,action:"text",text:txt})});toast(r.message||(r.ok?"已发送":"发送失败"));if(r.ok)inp.value="";setTimeout(poll,350)};
+document.getElementById("msgInp").onkeydown=e=>{if(e.key==="Enter")document.getElementById("sendBtn").click()};
+document.getElementById("scrToggle").onclick=()=>{showScr=!showScr;document.getElementById("scrWrap").classList.toggle("hide",!showScr);document.getElementById("scrToggle").textContent=showScr?"隐藏画面":"展开画面";if(showScr)pollScr()};
+document.getElementById("themeBtn").onclick=()=>{const l=document.body.classList.toggle("light");localStorage.setItem("theme",l?"light":"dark")};
+document.getElementById("refBtn").onclick=()=>{poll();toast("已刷新")};
+document.getElementById("logoutBtn").onclick=async()=>{await fetch("/api/logout",{method:"POST"});showLogin();toast("已退出登录")};
+poll();setInterval(()=>{if(!document.hidden&&!document.getElementById("mainView").classList.contains("hide"))poll()},3000);
+</script>
+</body>
+</html>
+""".replace("__BRAND__", BRAND_TITLE)
+
+
+class MobileHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def _sec_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+
+    def _send_bytes(self, code: int, ctype: str, data: bytes, extra: list[tuple[str, str]] | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self._sec_headers()
+        for k, v in (extra or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, code: int, obj: Any, extra: list[tuple[str, str]] | None = None) -> None:
+        self._send_bytes(code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"), extra)
+
+    def _client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _is_authed(self) -> bool:
+        tok, sec = load_or_create_token()
+        auth_h = self.headers.get("Authorization", "")
+        if auth_h.startswith("Bearer "):
+            cand = auth_h[7:].strip()
+            if cand and hmac.compare_digest(cand, tok):
+                return True
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            jar = cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                if COOKIE_NAME in jar and verify_cookie_value(jar[COOKIE_NAME].value, sec):
+                    return True
+            except cookies.CookieError:
+                pass
+        return False
+
+    def _read_json(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        if length < 0 or length > MAX_BODY:
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except (UnicodeDecodeError, ValueError):
+            return None
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/":
+            self._send_bytes(200, "text/html; charset=utf-8", INDEX_HTML.encode("utf-8"))
+            return
+        if path == "/manifest.webmanifest":
+            self._send_bytes(200, "application/manifest+json; charset=utf-8", json.dumps(MANIFEST_OBJ, ensure_ascii=False).encode("utf-8"))
+            return
+        if path == "/icon.svg":
+            self._send_bytes(200, "image/svg+xml; charset=utf-8", ICON_SVG.encode("utf-8"))
+            return
+        if path == "/pair":
+            ip = self._client_ip()
+            if _rate_limited(ip):
+                self._send_json(429, {"ok": False, "error": "rate_limited"})
+                return
+            tok, sec = load_or_create_token()
+            cand = (qs.get("token") or [""])[0].strip()
+            if cand and hmac.compare_digest(cand, tok):
+                _clear_auth_fail(ip)
+                cv = make_cookie_value(sec)
+                cookie_hdr = f"{COOKIE_NAME}={cv}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict"
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", cookie_hdr)
+                self._sec_headers()
+                self.end_headers()
+                return
+            _record_auth_fail(ip)
+            self._send_json(401, {"ok": False, "error": "invalid_token"})
+            return
+        if path == "/api/state":
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            sess, spath = _active_session()
+            act_proj = pathlib.Path(spath).name if spath else ""
+            self._send_json(200, {
+                "ok": True,
+                "active_session": sess,
+                "active_project": act_proj,
+                "projects": _list_projects(),
+                "snapshot": _parse_snapshot(),
+                "tokens": _get_tokens_summary(),
+            })
+            return
+        if path == "/api/screen":
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            tool = (qs.get("tool") or ["AGY"])[0]
+            self._send_json(200, _capture_screen(tool))
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path == "/api/login":
+            ip = self._client_ip()
+            if _rate_limited(ip):
+                self._send_json(429, {"ok": False, "error": "rate_limited"})
+                return
+            body = self._read_json()
+            if body is None:
+                self._send_json(400, {"ok": False, "error": "bad_json"})
+                return
+            tok, sec = load_or_create_token()
+            cand = str(body.get("token") or "").strip()
+            if cand and hmac.compare_digest(cand, tok):
+                _clear_auth_fail(ip)
+                cv = make_cookie_value(sec)
+                cookie_hdr = f"{COOKIE_NAME}={cv}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict"
+                self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_hdr)])
+                return
+            _record_auth_fail(ip)
+            self._send_json(401, {"ok": False, "error": "invalid_token"})
+            return
+        if path == "/api/logout":
+            cookie_hdr = f"{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_hdr)])
+            return
+        if path == "/api/send":
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            body = self._read_json()
+            if body is None:
+                self._send_json(400, {"ok": False, "message": "请求体无效"})
+                return
+            tool = str(body.get("tool") or "")
+            action = str(body.get("action") or "")
+            if tool not in ("AGY", "Codex") or action not in ("choice", "cancel", "text"):
+                self._send_json(400, {"ok": False, "message": "非法操作"})
+                return
+            self._send_json(200, _call_status_send(body))
+            return
+        if path == "/api/control":
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            body = self._read_json()
+            if body is None:
+                self._send_json(400, {"ok": False, "message": "请求体无效"})
+                return
+            self._send_json(200, _exec_control(body))
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+
+def _read_running_pid() -> tuple[int, dict[str, Any]]:
+    meta: dict[str, Any] = {}
+    try:
+        mp = meta_path()
+        if mp.exists():
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    pp = pid_path()
+    if not pp.exists():
+        return 0, meta
+    try:
+        pid = int(pp.read_text(encoding="utf-8").strip())
+        if pid <= 1:
+            return 0, meta
+        os.kill(pid, 0)
+        cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+        if "agent-capsule-mobile" in cmd or "mobile" in cmd:
+            return pid, meta
+    except (OSError, ValueError):
+        return 0, meta
+    return 0, meta
+
+
+def _format_urls(port: int, lan_port: int, tok: str) -> list[str]:
+    return [
+        f"本机/ADB: http://127.0.0.1:{port}/pair?token={tok}",
+        f"USB 转发: adb reverse tcp:{port} tcp:{port}",
+        f"局域网中继: http://<WINDOWS-LAN-IP>:{lan_port}/pair?token={tok}",
+    ]
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    host = "0.0.0.0" if args.lan else args.host
+    port = int(args.port)
+    lan_port = int(args.lan_port)
+    load_or_create_token()
+    _atomic_write_private(pid_path(), f"{os.getpid()}\n")
+    _atomic_write_private(meta_path(), json.dumps({"host": host, "port": port, "lan_port": lan_port}, ensure_ascii=False))
+    srv = ThreadingHTTPServer((host, port), MobileHandler)
+    srv.daemon_threads = True
+
+    def _stop(_sig: int, _frm: Any) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        srv.serve_forever(poll_interval=0.4)
+    finally:
+        srv.server_close()
+        try:
+            if pid_path().exists() and pid_path().read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path().unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    pid, meta = _read_running_pid()
+    tok, _ = load_or_create_token()
+    if pid:
+        p = int(meta.get("port") or args.port)
+        lp = int(meta.get("lan_port") or args.lan_port)
+        print(f"STATUS: running pid={pid} host={meta.get('host', '127.0.0.1')} port={p} lan_port={lp}")
+        for ln in _format_urls(p, lp, tok):
+            print(ln)
+        return 0
+    cmd = [
+        sys.executable,
+        "-S",
+        str(pathlib.Path(__file__).resolve()),
+        "serve",
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--lan-port",
+        str(args.lan_port),
+    ]
+    if args.lan:
+        cmd.append("--lan")
+    log_file = state_dir() / "mobile.log"
+    with open(log_file, "ab") as lf:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True, env=dict(os.environ))
+    ready = False
+    for _ in range(40):
+        try:
+            with socket.create_connection(("127.0.0.1", int(args.port)), timeout=0.15):
+                ready = True
+                break
+        except OSError:
+            time.sleep(0.05)
+    pid, meta = _read_running_pid()
+    if not ready:
+        print("STATUS: failed")
+        return 1
+    print(f"STATUS: running pid={pid} host={meta.get('host', args.host)} port={args.port} lan_port={args.lan_port}")
+    for ln in _format_urls(int(args.port), int(args.lan_port), tok):
+        print(ln)
+    return 0
+
+
+def cmd_stop() -> int:
+    pid, _ = _read_running_pid()
+    if not pid:
+        pid_path().unlink(missing_ok=True)
+        print("STATUS: stopped")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(30):
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.05)
+        except OSError:
+            break
+    pid_path().unlink(missing_ok=True)
+    print("STATUS: stopped")
+    return 0
+
+
+def cmd_status() -> int:
+    pid, meta = _read_running_pid()
+    tok, _ = load_or_create_token()
+    port = int(meta.get("port") or DEFAULT_PORT)
+    lan_port = int(meta.get("lan_port") or DEFAULT_LAN_PORT)
+    if pid:
+        print(f"STATUS: running pid={pid} host={meta.get('host', '127.0.0.1')} port={port} lan_port={lan_port}")
+    else:
+        print(f"STATUS: stopped port={port} lan_port={lan_port}")
+    for ln in _format_urls(port, lan_port, tok):
+        print(ln)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="agent-capsule-mobile")
+    sub = p.add_subparsers(dest="action")
+    for name in ("serve", "start"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--host", default="127.0.0.1")
+        sp.add_argument("--port", type=int, default=DEFAULT_PORT)
+        sp.add_argument("--lan", action="store_true")
+        sp.add_argument("--lan-port", type=int, default=DEFAULT_LAN_PORT)
+    sub.add_parser("stop")
+    sub.add_parser("status")
+    sub.add_parser("url")
+    sub.add_parser("rotate-token")
+    args = p.parse_args(argv)
+    act = args.action or "status"
+    if act == "serve":
+        return cmd_serve(args)
+    if act == "start":
+        return cmd_start(args)
+    if act == "stop":
+        return cmd_stop()
+    if act == "url":
+        _, meta = _read_running_pid()
+        tok, _ = load_or_create_token()
+        for ln in _format_urls(int(meta.get("port") or DEFAULT_PORT), int(meta.get("lan_port") or DEFAULT_LAN_PORT), tok):
+            print(ln)
+        return 0
+    if act == "rotate-token":
+        tok = rotate_token()
+        _, meta = _read_running_pid()
+        print("TOKEN_ROTATED: ok")
+        for ln in _format_urls(int(meta.get("port") or DEFAULT_PORT), int(meta.get("lan_port") or DEFAULT_LAN_PORT), tok):
+            print(ln)
+        return 0
+    return cmd_status()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

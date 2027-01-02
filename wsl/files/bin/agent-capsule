@@ -2,7 +2,7 @@
 set -euo pipefail
 export PATH="$HOME/.local/bin:/usr/bin:/bin"
 root=$(realpath -e "$HOME/work")
-usage() { printf '%s\n' '用法: agent-capsule [项目目录] | agent-capsule --list | agent-capsule --tokens [参数] | agent-capsule --preview | agent-capsule --restart-agents [项目目录] | agent-capsule --check' '只管理 ~/work 内的项目。'; }
+usage() { printf '%s\n' '用法: agent-capsule [项目目录] | agent-capsule --list | agent-capsule --tokens [参数] | agent-capsule --mobile [start|stop|status|url|rotate-token] | agent-capsule --preview | agent-capsule --restart-agents [项目目录] | agent-capsule --check' '只管理 ~/work 内的项目。'; }
 handle_ctrl_q() {
   local sock="${1:-}" sess="${2:-}" win="${3:-}" pane="${4:-}" in_mode="${5:-0}"
   [[ $sock =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || return 0
@@ -279,8 +279,10 @@ handle_preview_sync() {
     [[ $cur_tok == "$tok" ]] || return 0
     "${hmux[@]}" send-keys -t "$pane" Enter >/dev/null 2>&1 || return 0
     local i after ab abl
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    for i in $(seq 1 24); do
       sleep 0.025
+      cur_tok=$("${hmux[@]}" show-options -gqv "$seq_key" 2>/dev/null || true)
+      [[ $cur_tok == "$tok" ]] || return 0
       after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
       ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
       abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
@@ -327,8 +329,10 @@ handle_preview_sync() {
     # Only send CSI u Alt+[ (\x1b[91;3u) if AGY actually transitioned to layout 3 ("Alt+[ list").
     # Never send Alt+[ in layout 2, or split view would collapse into list-only (layout 1).
     local i after ab abl
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    for i in $(seq 1 40); do
       sleep 0.03
+      cur_tok=$("${hmux[@]}" show-options -gqv "$seq_key" 2>/dev/null || true)
+      [[ $cur_tok == "$tok" ]] || return 0
       after=$("${hmux[@]}" capture-pane -p -t "$pane" 2>/dev/null || true)
       ab=$(printf '%s\n' "$after" | awk 'NF { lines[++n] = $0 } END { s = n - 2; if (s < 1) s = 1; for (i = s; i <= n; i++) print lines[i] }')
       abl=$(printf '%s\n' "$ab" | sed 's/│.*//')
@@ -400,6 +404,7 @@ case ${1:-} in
   --help|-h) usage; exit 0 ;;
   --list) find "$root" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -printf '%f\n' | LC_ALL=C sort; exit 0 ;;
   --tokens) shift; exec "$HOME/.local/bin/agent-capsule-tokens" --summary "$@" ;;
+  --mobile) shift; exec "$HOME/.local/bin/agent-capsule-mobile" "$@" ;;
   --preview) exec /usr/bin/python3 -I -B "$HOME/.local/lib/agent-capsule/home.py" --preview ;;
   --check) tmux -V; agy agentview --help >/dev/null 2>&1; codex agents --help >/dev/null; printf 'workspace=%s\n' "$root"; exit 0 ;;
   --ctrl-q) shift; handle_ctrl_q "$@"; exit 0 ;;
@@ -518,7 +523,8 @@ if ! "${mux[@]}" list-windows -t "=$session" -F '#{window_name}' | grep -Fxq Pro
   "${mux[@]}" new-window -d -t "=$session:" -n Processes -c "$project" /usr/bin/watch -n 2 -t -x /usr/bin/ps -u "$(id -u)" -o pid,ppid,etime,pcpu,pmem,comm --sort=-pcpu
 fi
 # AgentCapsule Obsidian Aura theme; applies only to this dedicated tmux server/session.
-"${mux[@]}" set-option -t "$session" status-interval 2
+"${mux[@]}" set-option -sg escape-time 10
+"${mux[@]}" set-option -t "$session" status-interval 5
 "${mux[@]}" set-option -t "$session" status-style 'bg=colour234,fg=colour250'
 "${mux[@]}" set-option -t "$session" status-left-length 24
 "${mux[@]}" set-option -t "$session" status-left '#[bg=colour141,fg=colour233,bold] ◆ AgentCapsule #[default] '

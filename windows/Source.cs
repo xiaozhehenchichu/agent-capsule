@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 static partial class Capsule {
@@ -116,6 +119,7 @@ static partial class Capsule {
         public bool TopMost = true;
         public int Tab;
         public string Theme = "obsidian";
+        public bool MobileLan;
 
         public static string NormalizeTheme(string value) {
             if (value == "porcelain" || value == "midnight" || value == "obsidian") return value;
@@ -155,6 +159,8 @@ static partial class Capsule {
                         }
                     } else if (key == "theme") {
                         p.Theme = NormalizeTheme(val.ToLowerInvariant());
+                    } else if (key == "mobile_lan") {
+                        p.MobileLan = (val == "1" || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase));
                     }
                 }
                 if (hasX && hasY) {
@@ -178,6 +184,7 @@ static partial class Capsule {
                 sb.Append("top_most=").Append(TopMost ? "1" : "0").Append("\r\n");
                 sb.Append("tab=").Append(Tab.ToString(Inv)).Append("\r\n");
                 sb.Append("theme=").Append(NormalizeTheme(Theme)).Append("\r\n");
+                sb.Append("mobile_lan=").Append(MobileLan ? "1" : "0").Append("\r\n");
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
                 if (File.Exists(path)) {
@@ -897,5 +904,111 @@ static partial class Capsule {
             return "{\"ok\":false,\"error\":\"wsl_offline\",\"message\":\"WSL 未运行\"}";
         }
         return transport(src.SendArgs, 4096, clock, jsonPayload);
+    }
+
+    internal sealed class TcpLanRelay : IDisposable {
+        readonly int listenPort;
+        readonly string targetHost;
+        readonly int targetPort;
+        readonly object gate = new object();
+        TcpListener listener;
+        Thread acceptThread;
+        volatile bool running;
+        int activeConns;
+        public int ActivePort { get; private set; }
+        public bool IsRunning { get { return running; } }
+        public string LastError { get; private set; }
+
+        public TcpLanRelay(int port, string host, int dstPort) {
+            listenPort = port;
+            targetHost = host;
+            targetPort = dstPort;
+            LastError = "";
+        }
+
+        public bool Start(IPAddress bindAddr) {
+            lock (gate) {
+                if (running) return true;
+                try {
+                    var l = new TcpListener(bindAddr, listenPort);
+                    l.Start(16);
+                    listener = l;
+                    ActivePort = ((IPEndPoint)l.LocalEndpoint).Port;
+                    running = true;
+                    LastError = "";
+                    acceptThread = new Thread(AcceptLoop);
+                    acceptThread.IsBackground = true;
+                    acceptThread.Start();
+                    return true;
+                } catch (Exception ex) {
+                    LastError = ex.GetType().Name;
+                    running = false;
+                    return false;
+                }
+            }
+        }
+
+        void AcceptLoop() {
+            while (running) {
+                TcpClient client = null;
+                try {
+                    TcpListener l = listener;
+                    if (l == null) break;
+                    client = l.AcceptTcpClient();
+                } catch (SocketException) {
+                    if (!running) break;
+                    continue;
+                } catch (ObjectDisposedException) {
+                    break;
+                } catch (Exception) {
+                    if (!running) break;
+                    continue;
+                }
+                if (Interlocked.Increment(ref activeConns) > 32) {
+                    Interlocked.Decrement(ref activeConns);
+                    try { client.Close(); } catch (Exception) { }
+                    continue;
+                }
+                TcpClient captured = client;
+                ThreadPool.QueueUserWorkItem(delegate { HandleClient(captured); });
+            }
+        }
+
+        void HandleClient(TcpClient inbound) {
+            TcpClient outbound = null;
+            try {
+                inbound.NoDelay = true;
+                outbound = new TcpClient();
+                outbound.NoDelay = true;
+                IAsyncResult ar = outbound.BeginConnect(targetHost, targetPort, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(2000)) return;
+                outbound.EndConnect(ar);
+                NetworkStream sIn = inbound.GetStream();
+                NetworkStream sOut = outbound.GetStream();
+                Task t1 = sIn.CopyToAsync(sOut, 65536);
+                Task t2 = sOut.CopyToAsync(sIn, 65536);
+                Task.WaitAny(new[] { t1, t2 });
+            } catch (Exception) {
+            } finally {
+                try { inbound.Close(); } catch (Exception) { }
+                if (outbound != null) { try { outbound.Close(); } catch (Exception) { } }
+                Interlocked.Decrement(ref activeConns);
+            }
+        }
+
+        public void Stop() {
+            lock (gate) {
+                running = false;
+                TcpListener l = listener;
+                listener = null;
+                if (l != null) {
+                    try { l.Stop(); } catch (Exception) { }
+                }
+            }
+        }
+
+        public void Dispose() {
+            Stop();
+        }
     }
 }

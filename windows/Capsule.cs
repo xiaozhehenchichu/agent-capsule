@@ -744,6 +744,7 @@ static partial class Capsule {
         readonly Font menuFont;
         readonly ToolStripMenuItem toggleItem;
         readonly ToolStripMenuItem tokenItem;
+        readonly ToolStripMenuItem mobileRelayItem;
         readonly ToolStripMenuItem themeItem;
         readonly ToolStripMenuItem refreshItem;
         readonly ToolStripMenuItem autoStartItem;
@@ -793,6 +794,7 @@ static partial class Capsule {
 
         ThemePalette theme;
         Source source;
+        TcpLanRelay lanRelay;
         View current;
         Usage usage;
         string connection = "未配置 source.conf";
@@ -903,6 +905,13 @@ static partial class Capsule {
                 ComputeLayout(); ApplySize(true); LayoutControls(); UpdatePollInterval(); Invalidate();
             };
 
+            mobileRelayItem = new ToolStripMenuItem("手机远程中继 (LAN :8766)");
+            mobileRelayItem.Click += delegate {
+                prefs.MobileLan = !prefs.MobileLan;
+                ApplyLanRelay();
+                SavePrefs();
+            };
+
             themeItem = new ToolStripMenuItem("切换主题");
             themeItem.Click += delegate { CycleTheme(); };
 
@@ -929,6 +938,7 @@ static partial class Capsule {
 
             menu.Items.Add(toggleItem);
             menu.Items.Add(tokenItem);
+            menu.Items.Add(mobileRelayItem);
             menu.Items.Add(themeItem);
             menu.Items.Add(refreshItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -940,6 +950,11 @@ static partial class Capsule {
             menu.Items.Add(exitItem);
             menu.Opening += delegate {
                 toggleItem.Text = expanded ? "收起胶囊" : "展开详情";
+                bool relayOn = (lanRelay != null && lanRelay.IsRunning);
+                mobileRelayItem.Checked = relayOn;
+                if (relayOn) mobileRelayItem.Text = "手机远程中继 (LAN :" + lanRelay.ActivePort.ToString(Inv) + " 运行中)";
+                else if (prefs.MobileLan && lanRelay != null && lanRelay.LastError.Length > 0) mobileRelayItem.Text = "手机远程中继 (端口占用)";
+                else mobileRelayItem.Text = "手机远程中继 (LAN :8766)";
                 themeItem.Text = "切换主题（当前：" + theme.DisplayName + "）";
                 autoStartItem.Checked = IsAutoStartEnabled();
                 pinItem.Checked = TopMost;
@@ -1010,6 +1025,7 @@ static partial class Capsule {
             Shown += delegate {
                 if (previewMode) return;
                 ApplyDarkHint();
+                ApplyLanRelay();
                 SystemEvents.PowerModeChanged += powerHandler;
                 SystemEvents.DisplaySettingsChanged += displayHandler;
                 StartWakeListener();
@@ -1026,6 +1042,7 @@ static partial class Capsule {
                     if (displayHandler != null) SystemEvents.DisplaySettingsChanged -= displayHandler;
                 }
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
+                if (lanRelay != null) { lanRelay.Dispose(); lanRelay = null; }
                 if (trayIcon != null) trayIcon.Dispose();
                 if (baseAppBitmap != null) baseAppBitmap.Dispose();
                 if (baseAppIcon != null) baseAppIcon.Dispose();
@@ -1038,6 +1055,19 @@ static partial class Capsule {
                 menuFont.Dispose();
                 stopEvent.Dispose();
             };
+        }
+
+        void ApplyLanRelay() {
+            if (previewMode) return;
+            if (prefs.MobileLan) {
+                if (lanRelay == null) lanRelay = new TcpLanRelay(8766, "127.0.0.1", 8765);
+                if (!lanRelay.IsRunning) lanRelay.Start(System.Net.IPAddress.Any);
+            } else {
+                if (lanRelay != null) {
+                    lanRelay.Dispose();
+                    lanRelay = null;
+                }
+            }
         }
 
         void ApplyMenuTheme() {

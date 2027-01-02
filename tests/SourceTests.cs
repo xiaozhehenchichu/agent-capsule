@@ -158,11 +158,39 @@ static class SourceTests {
             j.Update(vf.Tokens);
             Check(File.Exists(tmpTsv) && File.ReadAllText(tmpTsv, Encoding.UTF8).Contains("2026-12-26\t600\t-\t560\t0"), "journal round-trip");
 
-            var pOut = new Prefs { HasPos = true, X = 123, Y = 456, TopMost = false, Tab = 2, Theme = "porcelain" };
+            var pOut = new Prefs { HasPos = true, X = 123, Y = 456, TopMost = false, Tab = 2, Theme = "porcelain", MobileLan = true };
             pOut.Save(tmpPrefs);
             Prefs pIn = Prefs.Load(tmpPrefs);
-            Check(pIn.HasPos && pIn.X == 123 && pIn.Y == 456 && !pIn.TopMost && pIn.Tab == 2 && pIn.Theme == "porcelain", "prefs round-trip");
+            Check(pIn.HasPos && pIn.X == 123 && pIn.Y == 456 && !pIn.TopMost && pIn.Tab == 2 && pIn.Theme == "porcelain" && pIn.MobileLan, "prefs round-trip");
             Check(Prefs.NormalizeTheme("bogus") == "obsidian", "prefs theme normalize");
+
+            // End-to-end TcpLanRelay loopback test on ephemeral ports
+            var echo = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            echo.Start();
+            int echoPort = ((System.Net.IPEndPoint)echo.LocalEndpoint).Port;
+            var echoTask = System.Threading.Tasks.Task.Run(delegate {
+                using (var srv = echo.AcceptTcpClient())
+                using (var st = srv.GetStream()) {
+                    var buf = new byte[16];
+                    int n = st.Read(buf, 0, buf.Length);
+                    if (n > 0) st.Write(buf, 0, n);
+                }
+                echo.Stop();
+            });
+            using (var relay = new Capsule.TcpLanRelay(0, "127.0.0.1", echoPort)) {
+                Check(relay.Start(System.Net.IPAddress.Loopback) && relay.ActivePort > 0, "relay start");
+                using (var cli = new System.Net.Sockets.TcpClient("127.0.0.1", relay.ActivePort))
+                using (var cs = cli.GetStream()) {
+                    byte[] msgBytes = Encoding.ASCII.GetBytes("PING");
+                    cs.Write(msgBytes, 0, msgBytes.Length);
+                    cs.Flush();
+                    byte[] rbuf = new byte[8];
+                    int rn = cs.Read(rbuf, 0, rbuf.Length);
+                    Check(Encoding.ASCII.GetString(rbuf, 0, rn) == "PING", "relay echo");
+                }
+                relay.Stop();
+            }
+            Check(echoTask.Wait(3000), "echo task finish");
         } finally {
             if (File.Exists(tmpTsv)) File.Delete(tmpTsv);
             if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
